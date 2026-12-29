@@ -151,6 +151,9 @@ func sessionOpen(e env, args []string) error {
 	if err != nil {
 		return err
 	}
+	if q.backfillDue(r) {
+		return fmt.Errorf("backfill %d must stop: renew to release it", id)
+	}
 	if why, is := q.ownersDevice(r); is {
 		return exitError{exitInUse, why}
 	}
@@ -179,7 +182,7 @@ func sessionOpen(e env, args []string) error {
 		released[name] = q.Released(name)
 	}
 	s, err := session.Open(session.Plan{
-		Released: released, Devices: devices, Holder: r.Run.String(), Request: id, LeaseUntil: r.Run.LeaseUntil, Apps: apps,
+		BackfillFor: r.Run.BackfillFor, Released: released, Devices: devices, Holder: r.Run.String(), Request: id, LeaseUntil: r.Run.LeaseUntil, Apps: apps,
 		Requirements: r.Requirements, Build: request.Build{APK: r.Build.APK},
 	}, "session", "hold")
 	if err != nil {
@@ -215,12 +218,18 @@ func sessionBegin(e env, args []string) error {
 	if err != nil {
 		return err
 	}
+	if q.backfillDue(r) {
+		return fmt.Errorf("backfill %d must stop: renew to release it", id)
+	}
 	if why, is := q.ownersDevice(r); is {
 		return exitError{exitInUse, why + ": close the session and pause"}
 	}
 	s, err := session.Find(r.KeeperDevice())
 	if err != nil {
 		return err
+	}
+	if (s.BackfillFor != 0 || r.Run.BackfillFor != 0) && (s.Request != id || s.BackfillFor != r.Run.BackfillFor || !s.LeaseUntil.Equal(r.Run.LeaseUntil)) {
+		return fmt.Errorf("open a matching backfill session for request %d", id)
 	}
 	if r.Requirements != nil && (s.Request != id || s.Requirements == nil) {
 		return fmt.Errorf("open a checked session for request %d first", id)
@@ -297,7 +306,30 @@ func findSession(device string) (*session.State, error) {
 	if err := knownDevice(device); err != nil {
 		return nil, err
 	}
-	return session.Find(device)
+	s, err := session.Find(device)
+	if err != nil || s.BackfillFor == 0 || s.Report != nil {
+		return s, err
+	}
+	o, err := openQueue(env{os.Stdin, os.Stdout, os.Stderr})
+	if err != nil {
+		return nil, err
+	}
+	q, err := o.load()
+	if err != nil {
+		return nil, err
+	}
+	r, err := q.Get(s.Request)
+	if err != nil {
+		return nil, err
+	}
+	if r.State != request.Running || r.Run.BackfillFor != s.BackfillFor || !r.Run.LeaseUntil.Equal(s.LeaseUntil) {
+		return nil, fmt.Errorf("backfill %d is no longer held", s.Request)
+	}
+	if q.backfillDue(r) {
+		_, err = o.recheckBackfills()
+		return nil, errors.Join(fmt.Errorf("backfill %d must stop for pair %d", s.Request, s.BackfillFor), err)
+	}
+	return s, nil
 }
 
 func sessionExec(_ env, args []string) error {
@@ -560,7 +592,14 @@ func sessionStatus(e env, args []string) error {
 }
 
 func sessionClose(e env, args []string) error {
-	s, _, err := sessionOf(args)
+	pos, err := parse(newFlags(), args, "the device")
+	if err != nil {
+		return err
+	}
+	if err := knownDevice(pos[0]); err != nil {
+		return err
+	}
+	s, err := session.Find(pos[0])
 	if err != nil {
 		return err
 	}

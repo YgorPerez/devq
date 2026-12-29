@@ -25,6 +25,7 @@ import (
 
 // Plan is what a session is opened for.
 type Plan struct {
+	BackfillFor  int                   `json:"backfill_for,omitempty"`
 	Released     map[string]time.Time  `json:"released,omitempty"`
 	Requirements *request.Requirements `json:"requirements,omitempty"`
 	Build        request.Build         `json:"build,omitzero"`

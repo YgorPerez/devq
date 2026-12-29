@@ -30,29 +30,31 @@ type Request struct {
 	ID       int    `json:"id"`
 	PoolName string `json:"pool,omitempty"`
 	Spec
-	State       State           `json:"state"`
-	SubmittedAt time.Time       `json:"submitted_at"`
-	From        string          `json:"from,omitempty"`         // the machine it was submitted on
-	Files       []File          `json:"files,omitempty"`        // what the keeper needs, kept on GitHub
-	Run         *Run            `json:"run,omitempty"`          // the current or last run
-	Passed      int             `json:"passed,omitempty"`       // blocks that went ahead of it since it last ran; see package order
-	Interrupted bool            `json:"interrupted,omitempty"`  // a keeper went silent in the middle, so it goes first
-	LeftMinutes int             `json:"left_minutes,omitempty"` // the estimate of what a pause left to do
-	Progress    json.RawMessage `json:"progress,omitempty"`     // a JSON object with what the blocks so far found
-	ClosedAt    *time.Time      `json:"closed_at,omitempty"`
-	Reason      string          `json:"reason,omitempty"`       // why it closed as it did
-	Result      json.RawMessage `json:"result,omitempty"`       // a JSON object from the keeper
-	ResultFiles []File          `json:"result_files,omitempty"` // recordings and logs, never on GitHub
-	Delivery    *Delivery       `json:"delivery,omitempty"`     // of ResultFiles
-	Releasing   *Release        `json:"release,omitempty"`      // once the tests passed, when it asks for one
+	State        State           `json:"state"`
+	WaitingSince time.Time       `json:"waiting_since,omitzero"` // pair requeued after a block
+	SubmittedAt  time.Time       `json:"submitted_at"`
+	From         string          `json:"from,omitempty"`         // the machine it was submitted on
+	Files        []File          `json:"files,omitempty"`        // what the keeper needs, kept on GitHub
+	Run          *Run            `json:"run,omitempty"`          // the current or last run
+	Passed       int             `json:"passed,omitempty"`       // blocks that went ahead of it since it last ran; see package order
+	Interrupted  bool            `json:"interrupted,omitempty"`  // a keeper went silent in the middle, so it goes first
+	LeftMinutes  int             `json:"left_minutes,omitempty"` // the estimate of what a pause left to do
+	Progress     json.RawMessage `json:"progress,omitempty"`     // a JSON object with what the blocks so far found
+	ClosedAt     *time.Time      `json:"closed_at,omitempty"`
+	Reason       string          `json:"reason,omitempty"`       // why it closed as it did
+	Result       json.RawMessage `json:"result,omitempty"`       // a JSON object from the keeper
+	ResultFiles  []File          `json:"result_files,omitempty"` // recordings and logs, never on GitHub
+	Delivery     *Delivery       `json:"delivery,omitempty"`     // of ResultFiles
+	Releasing    *Release        `json:"release,omitempty"`      // once the tests passed, when it asks for one
 }
 
 // Run is who holds a request.
 type Run struct {
 	Holder
-	StartedAt  time.Time `json:"started_at"`
-	LeaseUntil time.Time `json:"lease_until"`       // when the keeper is late
-	Resumes    bool      `json:"resumes,omitempty"` // an interrupted block goes on
+	BackfillFor int       `json:"backfill_for,omitempty"` // protected pair, lease cannot extend
+	StartedAt   time.Time `json:"started_at"`
+	LeaseUntil  time.Time `json:"lease_until"`       // when the keeper is late
+	Resumes     bool      `json:"resumes,omitempty"` // an interrupted block goes on
 }
 
 // Holder is one keeper on one machine.
@@ -154,7 +156,10 @@ func (e NotHeld) Error() string { return e.msg }
 
 // Pause ends a block of a running request, which continues later with this
 // progress. Its passes count from zero again.
-func (r *Request) Pause(progress json.RawMessage, left int) {
+func (r *Request) Pause(progress json.RawMessage, left int, now time.Time) {
+	if r.SecondDevice != "" {
+		r.WaitingSince = now
+	}
 	r.State, r.Progress, r.LeftMinutes, r.Passed, r.Interrupted = Paused, progress, left, 0, false
 }
 

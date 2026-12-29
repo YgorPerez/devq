@@ -2,7 +2,8 @@
 // queue.
 //
 // All open requests stand in one ranking, the same for every device: those whose
-// block was interrupted, those passed over twice, then owner, urgent and normal. Inside an urgency, a
+// block was interrupted, those passed over twice or pairs waiting ten minutes,
+// then owner, urgent and normal. Inside an urgency, a
 // request that already had a block and an unbroken run longer than a block let
 // the others go first. Then the lower id, which arrived first.
 //
@@ -30,16 +31,21 @@ const (
 
 // Batch is what a keeper runs in one block.
 type Batch struct {
-	Requests []*request.Request // in the order to run them
-	chosen   *request.Request
-	passed   []*request.Request
-	target   string
-	minutes  int // the estimate for the block
+	Requests    []*request.Request // in the order to run them
+	chosen      *request.Request
+	passed      []*request.Request
+	target      string
+	backfillFor int
+	minutes     int // the estimate for the block
 }
+
+// ErrHeld means the device is idle but reserved for a protected pair.
+// Its watcher still needs to check that this half is reachable.
+var ErrHeld = errors.New("held for request")
 
 // Next returns the batch the keeper of that device should claim, or why there
 // is none.
-func Next(requests []*request.Request, device string, away map[string]string) (*Batch, error) {
+func Next(requests []*request.Request, device string, away map[string]string, now time.Time) (*Batch, error) {
 	if why, unavailable := away[device]; unavailable {
 		return nil, fmt.Errorf("%s is %s", device, why)
 	}
@@ -59,7 +65,7 @@ func Next(requests []*request.Request, device string, away map[string]string) (*
 		}
 		view = append(view, r)
 	}
-	b, err := next(view, device)
+	b, err := ranking(now).next(view, device)
 	if err != nil {
 		return nil, err
 	}
@@ -95,20 +101,70 @@ func (b *Batch) bind() {
 	}
 }
 
-func next(requests []*request.Request, device string) (*Batch, error) {
-	places := assign(requests)
+func (at ranking) next(requests []*request.Request, device string) (*Batch, error) {
+	places := at.assign(requests)
 	p, taken := places[device]
 	switch {
 	case !taken:
-		return nil, whyIdle(requests, places, device)
+		return nil, at.whyIdle(requests, places, device)
 	case p.use == runs:
 		return nil, busy(p.by, device)
 	case p.use == held:
-		return nil, fmt.Errorf("%s is held for request %d, which goes first: %w", device, p.by.ID, whyBlocked(p.by, places))
+		if b := at.backfill(requests, device, p.by); b != nil {
+			return b, nil
+		}
+		return nil, fmt.Errorf("%s is %w %d, which goes first: %v", device, ErrHeld, p.by.ID, whyBlocked(p.by, places))
 	case p.by.KeeperDevice() != device:
 		return nil, fmt.Errorf("request %d goes next on %s, and the keeper of %s runs it", p.by.ID, device, p.by.KeeperDevice())
 	}
-	return batchOf(requests, p.by), nil
+	return at.batchOf(requests, p.by), nil
+}
+
+// Backfill runs alone. Only trust an intact single claim whose original
+// estimate still matches its lease. A renewal cannot create a larger gap.
+func (at ranking) backfill(requests []*request.Request, device string, pair *request.Request) *Batch {
+	if pair.Interrupted {
+		return nil
+	}
+	now := time.Time(at)
+	deadline := BackfillDeadline(requests, pair, device, now)
+	for _, single := range at.ranked(requests) {
+		if single.Device != device || single.SecondDevice != "" || single.Unbroken || single.Interrupted || single.Remaining() < 1 || single.Remaining() > blockMinutes {
+			continue
+		}
+		if !now.Add(time.Duration(single.Remaining()) * time.Minute).After(deadline) {
+			return &Batch{Requests: []*request.Request{single}, chosen: single, minutes: single.Remaining(), backfillFor: pair.ID}
+		}
+	}
+	return nil
+}
+
+// BackfillDeadline leaves a minute for stopping and restoration. Return
+// zero if the peer has no reliable end. On recheck, a replacement claim
+// starting after this backfill cannot justify continuing it.
+func BackfillDeadline(requests []*request.Request, pair *request.Request, device string, start time.Time) time.Time {
+	other := pair.Device
+	if other == device {
+		other = pair.SecondDevice
+	}
+	for _, r := range requests {
+		if r.State != request.Running || r.Device != other {
+			continue
+		}
+		if r.SecondDevice != "" || r.Run.BackfillFor != 0 || r.Run.Resumes || len(Mates(requests, r)) != 1 ||
+			r.Run.StartedAt.After(start) || r.Remaining() < 1 || r.Remaining() > request.MaxMinutes {
+			return time.Time{}
+		}
+		end := r.Run.StartedAt.Add(time.Duration(r.Remaining()) * time.Minute)
+		if !end.Equal(r.Run.LeaseUntil) {
+			return time.Time{}
+		}
+		if limit, ok := ReassessAt(requests, r); ok && limit.Before(end) {
+			end = limit
+		}
+		return end.Add(-time.Minute)
+	}
+	return time.Time{}
 }
 
 // place is what a device is given to.
@@ -127,9 +183,9 @@ const (
 
 // Holds describes protected pairs that keep one free device while waiting
 // for the other. An unbound pool cannot reserve a particular device.
-func Holds(requests []*request.Request, away map[string]string) map[int]string {
+func Holds(requests []*request.Request, away map[string]string, now time.Time) map[int]string {
 	fixed := slices.DeleteFunc(Within(requests, away), func(r *request.Request) bool { return r.Pool() != nil })
-	places := assign(fixed)
+	places := ranking(now).assign(fixed)
 	out := map[int]string{}
 	for name, p := range places {
 		if p.use == held {
@@ -140,10 +196,10 @@ func Holds(requests []*request.Request, away map[string]string) map[int]string {
 }
 
 // assign gives each device to a request, going down the ranking. A request
-// takes all its devices or none. One that was interrupted or passed over twice also
+// takes all its devices or none. An interrupted or protected pair also
 // keeps the free one while the other is in use. Every keeper goes down the same ranking,
 // so two requests can never each hold what the other needs.
-func assign(requests []*request.Request) map[string]place {
+func (at ranking) assign(requests []*request.Request) map[string]place {
 	places := map[string]place{}
 	for _, r := range requests {
 		if r.State == request.Running {
@@ -154,7 +210,7 @@ func assign(requests []*request.Request) map[string]place {
 			}
 		}
 	}
-	for _, r := range ranked(requests) {
+	for _, r := range at.ranked(requests) {
 		var free []string
 		for _, d := range r.Devices() {
 			if _, taken := places[d]; !taken {
@@ -163,7 +219,7 @@ func assign(requests []*request.Request) map[string]place {
 		}
 		use := goes
 		if len(free) < len(r.Devices()) {
-			if !exhausted(r) && !r.Interrupted {
+			if !at.protected(r) && !r.Interrupted {
 				continue
 			}
 			use = held
@@ -175,18 +231,18 @@ func assign(requests []*request.Request) map[string]place {
 	return places
 }
 
-func ranked(requests []*request.Request) []*request.Request {
+func (at ranking) ranked(requests []*request.Request) []*request.Request {
 	var open []*request.Request
 	for _, r := range requests {
 		if r.Open() {
 			open = append(open, r)
 		}
 	}
-	slices.SortFunc(open, compare)
+	slices.SortFunc(open, at.compare)
 	return open
 }
 
-func compare(a, b *request.Request) int {
+func (at ranking) compare(a, b *request.Request) int {
 	first := func(is func(*request.Request) bool) int {
 		switch {
 		case is(a) == is(b):
@@ -197,17 +253,23 @@ func compare(a, b *request.Request) int {
 		return 1
 	}
 	interrupted := func(r *request.Request) bool { return r.Interrupted }
-	if exhausted(a) && exhausted(b) && a.Interrupted == b.Interrupted {
+	if at.protected(a) && at.protected(b) && a.Interrupted == b.Interrupted {
 		return a.ID - b.ID
 	}
 	return cmp.Or(
 		first(interrupted),
-		first(exhausted),
+		first(at.protected),
 		first(func(r *request.Request) bool { return r.Urgency == request.Owner }),
 		first(func(r *request.Request) bool { return r.Urgency == request.Urgent }),
 		first(func(r *request.Request) bool { return !yields(r) }),
 		a.ID-b.ID,
 	)
+}
+
+type ranking time.Time
+
+func (at ranking) protected(r *request.Request) bool {
+	return exhausted(r) || r.SecondDevice != "" && time.Time(at).Sub(cmp.Or(r.WaitingSince, r.SubmittedAt)) >= 10*time.Minute
 }
 
 func exhausted(r *request.Request) bool { return r.Passed >= maxPasses }
@@ -220,17 +282,17 @@ func yields(r *request.Request) bool {
 
 // batchOf adds to the chosen request those that share its build and setup.
 // While others wait, all of them together must fit in one block.
-func batchOf(requests []*request.Request, chosen *request.Request) *Batch {
+func (at ranking) batchOf(requests []*request.Request, chosen *request.Request) *Batch {
 	b := &Batch{Requests: []*request.Request{chosen}, chosen: chosen, minutes: chosen.Remaining()}
 	var joining, waiting []*request.Request
 	barrier := 0 // the first request that nobody may pass any more, by id
 	wait := func(r *request.Request) {
 		waiting = append(waiting, r)
-		if exhausted(r) && (barrier == 0 || r.ID < barrier) {
+		if at.protected(r) && (barrier == 0 || r.ID < barrier) {
 			barrier = r.ID
 		}
 	}
-	for _, r := range ranked(requests) {
+	for _, r := range at.ranked(requests) {
 		if r == chosen || !shareDevice(r, chosen) {
 			continue
 		}
@@ -257,20 +319,20 @@ func batchOf(requests []*request.Request, chosen *request.Request) *Batch {
 		if chosen.Interrupted {
 			break
 		}
-		if r.ID < latest.ID || compare(r, chosen) < 0 {
+		if r.ID < latest.ID || at.compare(r, chosen) < 0 {
 			b.passed = append(b.passed, r)
 		}
 	}
 	// The short ones need not wait for the long ones, except for a request that
 	// was passed over enough.
 	slices.SortStableFunc(b.Requests, func(a, b *request.Request) int {
-		return cmp.Compare(last(a), last(b))
+		return cmp.Compare(at.last(a), at.last(b))
 	})
 	return b
 }
 
-func last(r *request.Request) int {
-	if long(r) && !exhausted(r) {
+func (at ranking) last(r *request.Request) int {
+	if long(r) && !at.protected(r) {
 		return 1
 	}
 	return 0
@@ -297,6 +359,7 @@ func (b *Batch) Claim(by request.Holder, now time.Time) error {
 		if err := r.Claim(by, now, now.Add(time.Duration(b.minutes)*time.Minute)); err != nil {
 			return err
 		}
+		r.Run.BackfillFor = b.backfillFor
 	}
 	for _, r := range b.passed {
 		r.Passed++
@@ -328,8 +391,8 @@ func busy(r *request.Request, device string) error {
 }
 
 // whyIdle says why no request can take a free device.
-func whyIdle(requests []*request.Request, places map[string]place, device string) error {
-	for _, r := range ranked(requests) {
+func (at ranking) whyIdle(requests []*request.Request, places map[string]place, device string) error {
+	for _, r := range at.ranked(requests) {
 		if slices.Contains(r.Devices(), device) {
 			return whyBlocked(r, places)
 		}

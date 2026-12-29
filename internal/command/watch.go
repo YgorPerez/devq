@@ -279,6 +279,9 @@ func (w *watcher) pass() {
 	w.healGuard()
 	o := &opened{env{w.stdin, w.log, w.log}, w.store, now}
 	q, err := o.store.Load()
+	if err == nil && slices.ContainsFunc(q.Requests, (&queue{q, now}).backfillDue) {
+		q, err = o.recheckBackfills()
+	}
 	w.steady = w.steady && awake
 	if err != nil {
 		w.log.printf("%v", err)

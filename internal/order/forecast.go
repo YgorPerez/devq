@@ -24,7 +24,7 @@ type Entry struct {
 // last, without a place.
 func Forecast(requests []*request.Request, away map[string]string, now time.Time) []Entry {
 	entries := forecast(Within(requests, away), now, away)
-	for _, r := range ranked(requests) {
+	for _, r := range ranking(now).ranked(requests) {
 		if why := Missing(r, away); why != "" {
 			entries = append(entries, Entry{Request: r, Why: why})
 		}
@@ -64,7 +64,7 @@ func forecast(requests []*request.Request, now time.Time, away map[string]string
 	places := map[string]int{}
 	for {
 		for _, name := range device.Names() {
-			b, err := Next(played, name, away)
+			b, err := Next(played, name, away, now)
 			if err != nil {
 				continue
 			}
@@ -73,14 +73,14 @@ func forecast(requests []*request.Request, now time.Time, away map[string]string
 				if !seen[r.ID] {
 					seen[r.ID] = true
 					places[name]++
-					entries = append(entries, Entry{real[r.ID], places[name], why(real[r.ID], r, b.chosen)})
+					entries = append(entries, Entry{real[r.ID], places[name], ranking(now).why(real[r.ID], r, b.chosen)})
 				}
 			}
 			for _, r := range b.passed {
 				r.Passed++
 			}
 			for _, r := range b.Requests {
-				r.State, r.Run = request.Running, &request.Run{StartedAt: now}
+				r.State, r.Run = request.Running, &request.Run{StartedAt: now, LeaseUntil: now.Add(time.Duration(b.minutes) * time.Minute), BackfillFor: b.backfillFor}
 			}
 			blocks[b.Requests[0].ID] = playedBlock{b.Requests, now}
 		}
@@ -95,7 +95,7 @@ func forecast(requests []*request.Request, now time.Time, away map[string]string
 				first, end = id, at
 			}
 		}
-		blocks[first].finish(played)
+		blocks[first].finish(played, end)
 		delete(blocks, first)
 		if end.After(now) {
 			now = end
@@ -126,19 +126,19 @@ func (b playedBlock) end(all []*request.Request) time.Time {
 	return b.start.Add(time.Duration(lasts) * time.Minute)
 }
 
-func (b playedBlock) finish(all []*request.Request) {
+func (b playedBlock) finish(all []*request.Request, now time.Time) {
 	_, left := b.minutes(all)
 	for _, r := range b.requests {
 		r.State = request.Done
 	}
 	if left > 0 {
-		b.requests[len(b.requests)-1].Pause(nil, left)
+		b.requests[len(b.requests)-1].Pause(nil, left, now)
 	}
 }
 
 // why explains the place of a request: as it is now, as the forecast sees it
 // when it starts, and the request its batch was chosen for.
-func why(now, then, chosen *request.Request) string {
+func (at ranking) why(now, then, chosen *request.Request) string {
 	var out []string
 	add := func(format string, args ...any) { out = append(out, fmt.Sprintf(format, args...)) }
 	if then != chosen {
@@ -147,6 +147,8 @@ func why(now, then, chosen *request.Request) string {
 		add("its block was interrupted, goes on first")
 	} else if exhausted(now) {
 		add("passed over twice")
+	} else if at.protected(now) {
+		add("pair protected after ten minutes waiting")
 	} else {
 		if now.Urgency != request.Normal {
 			add("%s: %s", now.Urgency, strings.Join(strings.Fields(now.UrgencyReason), " "))

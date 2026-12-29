@@ -41,15 +41,15 @@ func TestListShowsTheOrderAndWhy(t *testing.T) {
 	queue(t, win, alone("cast", 5, fields{"second_device": "redmi"}))
 
 	order, line := listed(t, win)
-	want(t, "list", order, "1 7 3 2 4 5 6 8")
+	want(t, "list", order, "1 7 8 2 3 4 5 6")
 	for id, wants := range map[string][]string{
 		"1": {"running - ", "with tcl keeper on WIN"},
 		"7": {"waiting 1 ", "urgent: app is down"},
-		"3": {"waiting 2 ", "by arrival"},
+		"3": {"waiting 4 ", "by arrival"},
 		"2": {"waiting 3 ", "unbroken", "two others pass"},
-		"4": {"waiting 4 ", "by arrival"},
-		"5": {"waiting 5 ", "joins request 4", "same build and setup"},
-		"8": {"waiting 7 ", "tcl+redmi", "redmi and tcl at once"},
+		"4": {"waiting 5 ", "by arrival"},
+		"5": {"waiting 6 ", "joins request 4", "same build and setup"},
+		"8": {"waiting 2 ", "tcl+redmi", "pair protected after ten minutes", "redmi and tcl at once"},
 	} {
 		contains(t, line[id], wants...)
 	}
@@ -62,13 +62,36 @@ func TestListShowsTheOrderAndWhy(t *testing.T) {
 		t.Errorf("list --json starts with %v", entries[:2])
 	}
 
-	// What next then gives is what list said.
+	// Match the forecast clock. The first two blocks take five minutes each.
 	win.OKInput(measured, "finish", "1", "done", "--result", "-")
 	var served []string
-	for range 6 {
+	for i := range 6 {
+		if i < 2 {
+			w.Now = w.Now.Add(5 * time.Minute)
+		}
 		served = append(served, serve(t, win, "tcl"))
 	}
-	want(t, "served", strings.Join(served, " "), "7 3 2 4 5 6 8")
+	want(t, "served", strings.Join(served, " "), "7 8 2 3 4 5 6")
+}
+
+func TestListKeepsUrgencyUntilPairWaitsTenMinutes(t *testing.T) {
+	t.Parallel()
+	w := devqtest.New(t)
+	m := w.Machine("WIN")
+	prepare(t, w,
+		alone("cast", 5, fields{"second_device": "redmi"}),
+		alone("fix", 1, urgency("urgent")),
+	)
+	w.Now = w.Now.Add(10*time.Minute - time.Second)
+	order, lines := listed(t, m)
+	want(t, "before protection", order, "2 1")
+	contains(t, lines["2"], "waiting 1 ", "urgent: reason of urgent")
+	contains(t, lines["1"], "waiting 2 ", "redmi and tcl at once")
+	w.Now = w.Now.Add(time.Second)
+	order, lines = listed(t, m)
+	want(t, "at protection", order, "1 2")
+	contains(t, lines["1"], "waiting 1 ", "pair protected after ten minutes")
+	want(t, "claim", claim(t, m, "tcl"), "1")
 }
 
 func TestListPlacesAPausedRequest(t *testing.T) {

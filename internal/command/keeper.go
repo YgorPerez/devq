@@ -55,6 +55,8 @@ func (q *queue) blockOf(r *request.Request, away map[string]string) block {
 	if why, is := q.ownersDevice(r); is {
 		b.PauseAt, b.PauseWhy = &q.now, why
 		b.releaseMates = true
+	} else if r.Run.BackfillFor != 0 {
+		b.PauseAt, b.PauseWhy = &r.Run.LeaseUntil, fmt.Sprintf("backfill for pair %d", r.Run.BackfillFor)
 	} else if at, limited := order.ReassessAt(order.Within(q.Requests, away), r); limited {
 		b.releaseMates = !q.now.Before(at)
 		if !r.Unbroken {
@@ -95,7 +97,13 @@ func next(e env, args []string) error {
 		return err
 	}
 	var claimed block
+	var idle error
 	err = o.change("Claim a request for "+*name, func(q *queue) error {
+		idle = nil
+		stopped, err := q.stopBackfills()
+		if err != nil {
+			return err
+		}
 		away, err := o.place(*name)
 		if err != nil {
 			return err
@@ -105,14 +113,18 @@ func next(e env, args []string) error {
 		if err != nil {
 			return err
 		}
-		batch, err := order.Next(eligible, *name, away)
+		batch, err := order.Next(eligible, *name, away, q.now)
 		if err != nil {
 			for _, r := range q.Requests {
 				if why := order.Missing(r, away); why != "" && r.Open() && slices.Contains(r.Devices(), *name) {
 					err = fmt.Errorf("%w; request %d %s", err, r.ID, why)
 				}
 			}
-			return exitError{exitNothing, errors.Join(append(blocked, err)...).Error()}
+			idle = exitError{exitNothing, errors.Join(append(blocked, err)...).Error()}
+			if stopped {
+				return nil
+			} // Commit the pause even when the pair still waits.
+			return idle
 		}
 		if checkpoint != "" {
 			if err := q.checkRetry(batch.Requests[0], checkpoint); err != nil {
@@ -128,6 +140,9 @@ func next(e env, args []string) error {
 	})
 	if err != nil {
 		return err
+	}
+	if idle != nil {
+		return idle
 	}
 	return e.printJSON(claimed)
 }
@@ -215,6 +230,12 @@ func finish(e env, args []string) error {
 		}
 		if outcome == request.Done && r.ReleaseCommit != "" && !*release {
 			return fmt.Errorf("request %d asks for a release: finish it with done --release if every device test in it passed, otherwise with failed", id)
+		}
+		if err := r.HeldBy(by); err != nil {
+			return err
+		}
+		if err := stopBackfillSession(r); err != nil {
+			return err
 		}
 		if err := r.Finish(by, outcome, *reason, result, q.now); err != nil {
 			return err

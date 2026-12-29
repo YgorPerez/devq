@@ -101,10 +101,8 @@ func (w *watcher) lookForAway(q *store.Queue, off map[string]store.Off) {
 			if w.retryLater(name) {
 				continue
 			}
-			if w.gone {
-				if l := w.lock(name); l.err != nil || l.inUse != "" {
-					continue
-				}
+			if w.gone && !w.freeForProbe(name) {
+				continue
 			}
 			if l := w.look(name, q.Released(name)); l.err != nil {
 				w.failed(name, l.err)
@@ -156,8 +154,18 @@ func (w *watcher) keeper(o *opened, q *store.Queue, name string) {
 	for _, reason := range blocked {
 		w.log.printf("Skipping a claim on %s: %v", name, reason)
 	}
-	batch, err := order.Next(eligible, name, (&queue{q, o.now}).away(w.state.Away))
+	batch, err := order.Next(eligible, name, (&queue{q, o.now}).away(w.state.Away), o.now)
 	if err != nil { // nothing to do now, so a keeper that did nothing was right
+		if errors.Is(err, order.ErrHeld) {
+			// Probe only the idle half. Losing it releases the other device.
+			if local, findErr := session.Current(name); findErr != nil {
+				w.log.printf("cannot check session on %s: %v", name, findErr)
+			} else if local == nil && (!w.gone || w.freeForProbe(name)) {
+				if l := w.look(name, q.Released(name)); l.err != nil && !errors.As(l.err, new(*session.Busy)) {
+					w.failed(name, l.err)
+				}
+			}
+		}
 		if k != nil && k.Times < 2 {
 			delete(w.state.Keepers, name)
 		}
@@ -228,6 +236,11 @@ func (w *watcher) over(q *store.Queue, id int, stuck problem) bool {
 		return err != nil || !r.Open()
 	}
 	return r.State == request.Cancelled || r.State.Closed() && strings.EqualFold(r.Run.Machine, w.here)
+}
+
+func (w *watcher) freeForProbe(name string) bool {
+	l := w.lock(name)
+	return l.err == nil && l.inUse == ""
 }
 
 // held asks the devices of a request that the silent primary runs whether its

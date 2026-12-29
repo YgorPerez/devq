@@ -67,7 +67,7 @@ type transition struct {
 func (q *queue) transitions() map[int]transition {
 	out := map[int]transition{}
 	away := q.away(nil)
-	holds := order.Holds(q.Requests, away)
+	holds := order.Holds(q.Requests, away, q.now)
 	for _, r := range q.Requests {
 		t := transition{state: r.State, interrupted: r.Interrupted}
 		if r.Releasing != nil {

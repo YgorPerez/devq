@@ -62,6 +62,9 @@ func pause(e env, args []string) error {
 		if err != nil {
 			return err
 		}
+		if err := stopBackfillSession(r); err != nil {
+			return err
+		}
 		if !*unstarted {
 			if _, off := q.ownersDevice(r); r.Unbroken && !off && !*human {
 				return fmt.Errorf("request %d asked for an unbroken run and cannot be paused: finish it, or return it with the reason", id)
@@ -70,7 +73,7 @@ func pause(e env, args []string) error {
 			if minutes == 0 {
 				minutes = max(1, r.Remaining()-int(q.now.Sub(r.Run.StartedAt)/time.Minute))
 			}
-			r.Pause(progress, minutes)
+			r.Pause(progress, minutes, q.now)
 			r.ResultFiles = append(r.ResultFiles, sending...)
 		} else {
 			mates = append(mates, r)
@@ -119,12 +122,22 @@ func renew(e env, args []string) error {
 		return err
 	}
 	var current block
+	var stopped error
 	var renewed *request.Request
 	var unknown error // why this machine does not know which devices are away
 	err = o.change(fmt.Sprintf("Renew the lease of request %d", id), func(q *queue) error {
+		stopped = nil
 		r, err := q.held(id, holder)
 		if err != nil {
 			return err
+		}
+		if q.backfillDue(r) {
+			if err := stopBackfillSession(r); err != nil {
+				return err
+			}
+			r.Pause(r.Progress, r.Remaining(), q.now)
+			stopped = fmt.Errorf("backfill %d paused for pair %d after its deadline or a forecast change", id, r.Run.BackfillFor)
+			return nil
 		}
 		// The lease counts more than when to pause.
 		away, err := o.place(r.KeeperDevice())
@@ -145,7 +158,7 @@ func renew(e env, args []string) error {
 			mates = nil
 		}
 		for _, m := range append(mates, r) {
-			if m.Run.LeaseUntil.Before(until) {
+			if m.Run.BackfillFor == 0 && m.Run.LeaseUntil.Before(until) {
 				m.Run.LeaseUntil = until
 			}
 		}
@@ -154,6 +167,9 @@ func renew(e env, args []string) error {
 	})
 	if err != nil {
 		return err
+	}
+	if stopped != nil {
+		return stopped
 	}
 	if unknown != nil {
 		fmt.Fprintln(e.stderr, "warning: pause_at may be too early, because it is not known which devices are out of reach:", unknown)

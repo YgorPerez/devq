@@ -300,3 +300,163 @@ func TestTwoKeepersNeverBlockEachOther(t *testing.T) {
 		m.OKInput(measured, "finish", id, "done", "--result", "-")
 	}
 }
+
+func TestPairProtectedAtTenMinutes(t *testing.T) {
+	t.Parallel()
+	w := devqtest.New(t)
+	m := w.Machine("WIN")
+	prepare(t, w,
+		alone("busy", 12, fields{"device": "redmi"}),
+		alone("pair", 5, fields{"second_device": "redmi"}),
+		alone("before", 5, nil),
+		alone("after", 5, urgency("owner")),
+	)
+	want(t, "busy", claim(t, m, "redmi"), "1")
+	w.Now = w.Now.Add(10*time.Minute - time.Second)
+	want(t, "before threshold", serve(t, m, "tcl"), "4")
+	w.Now = w.Now.Add(time.Second)
+	refused(t, m.Run("next", "--device", "tcl"), 4, "held for request 2")
+	m.OKInput(measured, "finish", "1", "done", "--result", "-")
+	queue(t, m, alone("late", 5, urgency("owner")))
+	want(t, "pair priority", claim(t, m, "tcl"), "2")
+}
+
+func TestPairBackfillEndsBeforeForecast(t *testing.T) {
+	t.Parallel()
+	w := devqtest.New(t)
+	m := w.Machine("WIN")
+	prepare(t, w,
+		alone("busy", 6, fields{"device": "redmi", "passed": 2}),
+		alone("pair", 5, fields{"second_device": "redmi", "passed": 2}),
+		alone("too long", 6, nil),
+		alone("cannot pause", 1, fields{"unbroken": true}),
+		alone("fits", 5, nil),
+		alone("fits", 5, nil),
+	)
+	want(t, "busy", claim(t, m, "redmi"), "1")
+	b := object(t, m.OK("next", "--device", "tcl"))
+	want(t, "only safe backfill", ids(t, b), "5")
+	want(t, "deadline", fmt.Sprint(b["pause_at"]), "2026-12-28T12:05:00Z")
+	renewed := object(t, m.OK("renew", "5", "--minutes", "60"))
+	want(t, "hard cap", fmt.Sprint(renewed["lease_until"]), "2026-12-28T12:05:00Z")
+	w.Now = w.Now.Add(5 * time.Minute)
+	m.OKInput(measured, "finish", "1", "done", "--result", "-")
+	win := w.Machine("BUILD-PC")
+	a := m.Start("", "next", "--device", "tcl")
+	c := win.Start("", "next", "--device", "tcl")
+	winners := 0
+	for _, p := range []*devqtest.Process{a, c} {
+		r := p.Wait()
+		if r.Code == 0 {
+			winners++
+			want(t, "winner", ids(t, object(t, r.Stdout)), "2")
+		} else {
+			refused(t, r, 4)
+		}
+	}
+	if winners != 1 {
+		t.Fatalf("got %d pair claims", winners)
+	}
+	want(t, "expired backfill", fmt.Sprint(show(t, m, "5")["state"]), "paused")
+}
+
+func TestPairEarlyReleaseRestoresBackfillBeforeClaim(t *testing.T) {
+	t.Parallel()
+	w := devqtest.New(t)
+	d := w.Device("tcl")
+	d.Set("settings/global/rate", "30")
+	m, other := w.Machine("WIN"), w.Machine("BUILD-PC")
+	prepare(t, w,
+		alone("busy", 10, fields{"device": "redmi", "passed": 2}),
+		alone("pair", 5, fields{"second_device": "redmi", "passed": 2}),
+		alone("short", 4, nil),
+	)
+	want(t, "busy", claim(t, other, "redmi"), "1")
+	want(t, "backfill", claim(t, m, "tcl"), "3")
+	m.OK("session", "open", "3", "--app", "com.example.finder")
+	m.OK("session", "set", "tcl", "global", "rate", "50")
+	other.OKInput(measured, "finish", "1", "done", "--result", "-")
+	refused(t, other.Run("next", "--device", "tcl"), 4)
+	if got := m.Run("renew", "3", "--minutes", "30"); got.Code == 0 {
+		t.Error("renewed after peer finished")
+	}
+	want(t, "restored", d.Get("settings/global/rate"), "30")
+	want(t, "pair", claim(t, other, "tcl"), "2")
+	if got := m.Run("renew", "3"); got.Code == 0 {
+		t.Error("late renewal reclaimed the device")
+	}
+}
+
+func TestPairWaitRestartsAtPause(t *testing.T) {
+	t.Parallel()
+	w := devqtest.New(t)
+	m := w.Machine("WIN")
+	prepare(t, w, alone("pair", 40, fields{"second_device": "redmi"}), alone("single", 5, nil))
+	want(t, "first", claim(t, m, "tcl"), "1")
+	w.Now = w.Now.Add(30 * time.Minute)
+	m.OKInput(partial, "pause", "1", "--progress", "-")
+	want(t, "waiting single", claim(t, m, "tcl"), "2")
+}
+
+func TestPairForecastChangeStopsSessionCommands(t *testing.T) {
+	t.Parallel()
+	w := devqtest.New(t)
+	d := w.Device("tcl")
+	m, other := w.Machine("WIN"), w.Machine("BUILD-PC")
+	prepare(t, w,
+		alone("busy", 10, fields{"device": "redmi", "passed": 2}),
+		alone("pair", 5, fields{"second_device": "redmi", "passed": 2}),
+		alone("short", 4, nil),
+	)
+	claim(t, other, "redmi")
+	claim(t, m, "tcl")
+	m.OK("session", "open", "3", "--app", "com.example.finder")
+	other.OK("renew", "1", "--minutes", "60")
+	refused(t, m.Run("session", "exec", "tcl", "--", "adb", "shell", "settings put global seen yes"), 1, "backfill")
+	if d.Get("settings/global/seen") == "yes" {
+		t.Fatal("command reached device after forecast changed")
+	}
+	refused(t, m.Run("next", "--device", "tcl"), 4, "held for request 2")
+	m.OK("guard", "off", "redmi", "--for", "2h")
+	want(t, "unavailable peer", serve(t, m, "tcl"), "3")
+	m.OK("guard", "on", "redmi")
+	other.OKInput(measured, "finish", "1", "done", "--result", "-")
+	queue(t, m, alone("late", 5, urgency("owner")))
+	want(t, "retained priority", claim(t, m, "tcl"), "2")
+}
+
+func TestBackfillPauseRestoresBeforeRelease(t *testing.T) {
+	t.Parallel()
+	w := devqtest.New(t)
+	d := w.Device("tcl")
+	d.Set("settings/global/rate", "30")
+	m := w.Machine("WIN")
+	prepare(t, w,
+		alone("busy", 10, fields{"device": "redmi", "passed": 2}),
+		alone("pair", 5, fields{"second_device": "redmi", "passed": 2}),
+		alone("short", 4, nil),
+	)
+	claim(t, m, "redmi")
+	claim(t, m, "tcl")
+	m.OK("session", "open", "3", "--app", "com.example.finder")
+	m.OK("session", "set", "tcl", "global", "rate", "50")
+	m.OKInput(partial, "pause", "3", "--progress", "-")
+	want(t, "restored", d.Get("settings/global/rate"), "30")
+}
+
+func TestBackfillDeadlinePersistsWhilePairStillWaits(t *testing.T) {
+	t.Parallel()
+	w := devqtest.New(t)
+	m := w.Machine("WIN")
+	prepare(t, w,
+		alone("busy", 6, fields{"device": "redmi", "passed": 2}),
+		alone("pair", 5, fields{"second_device": "redmi", "passed": 2}),
+		alone("short", 5, nil),
+	)
+	claim(t, m, "redmi")
+	claim(t, m, "tcl")
+	w.Now = w.Now.Add(5 * time.Minute)
+	refused(t, m.Run("next", "--device", "tcl"), 4, "held for request 2")
+	want(t, "deadline", fmt.Sprint(show(t, m, "3")["state"]), "paused")
+	refused(t, m.Run("renew", "3"), 1, "paused")
+}

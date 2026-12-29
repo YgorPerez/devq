@@ -26,6 +26,10 @@ For each claimed request, mark readiness when preparation starts with `devq stag
 
    Any exit code but 0 from either means there is nothing for you to do now: stop. A person may use the device, or the Owner may have taken it for a while. `next` prints the batch, in the order to run it. Requests in it share one build and one setup. `progress` in a request is what its earlier blocks found: go on from there.
 
+   A pair gets priority after two bypasses or ten minutes waiting. When one device is unavailable the other can still serve ordinary requests. During a protected wait, a single pausable request may run alone if its estimate fits with one minute left for stopping and restoration. Only an unchanged single claim on the other device supplies a forecast, capped at the next reassessment.
+
+   When `run.backfill_for` names a pair, `pause_at` is a hard deadline. Renew before each step and save progress with `pause` before that deadline. Renewal cannot extend it. If the other claim ends or its forecast changes, stop immediately. The owning machine closes the matching session and checks restoration before automatic pause. Inspect the session report if restoration fails. An automatic pause retains the previous checkpoint and assumes no new progress.
+
 2. **Read every request of the batch.** Return those that cannot be run as written, and say what must change:
 
    ```sh

@@ -92,7 +92,7 @@ func list(e env, args []string) error {
 	}
 	incidents := map[string]store.Incident{}
 	away := q.away(o.awayNow(incidents))
-	holds := order.Holds(q.Requests, away)
+	holds := order.Holds(q.Requests, away, q.now)
 	shown := order.Forecast(q.Requests, away, q.now)
 	if *all {
 		for _, r := range q.Requests {
@@ -171,7 +171,7 @@ func inspect(e env, args []string, onlyWait bool) error {
 	var away map[string]string
 	if !r.State.Closed() {
 		away = q.away(o.awayNow(incidents))
-		hold = order.Holds(q.Requests, away)[id]
+		hold = order.Holds(q.Requests, away, q.now)[id]
 		for _, row := range order.Forecast(q.Requests, away, q.now) {
 			if row.ID == id {
 				entry = row

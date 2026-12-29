@@ -358,7 +358,7 @@ func (h *holder) follow(o Order) answer {
 	switch o.Do {
 	case "lease":
 		h.mu.Lock()
-		if o.Until.After(h.state.LeaseUntil) {
+		if h.state.BackfillFor == 0 && o.Until.After(h.state.LeaseUntil) {
 			h.state.LeaseUntil = o.Until
 		}
 		h.mu.Unlock()
