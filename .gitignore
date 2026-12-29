@@ -1,0 +1,11 @@
+dist/
+/devq
+/devq.exe
+
+*.apk
+*.zip
+*.json
+*.log
+*.pem
+*.key
+*.env

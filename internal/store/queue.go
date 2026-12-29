@@ -1,0 +1,124 @@
+package store
+
+import (
+	"fmt"
+	"maps"
+	"path"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/YgorPerez/devq/internal/request"
+)
+
+const requestDir = "requests/"
+
+// Queue is every request at one moment.
+type Queue struct {
+	Requests []*request.Request // by id, which is the order of arrival
+	broken   map[int]error      // requests this devq cannot read
+	off      map[string]Off     // by device; OffAt leaves out what is over
+	last     int                // the highest id in use
+}
+
+// Load reads the queue.
+func (s *Store) Load() (*Queue, error) {
+	files, err := s.Read()
+	if err != nil {
+		return nil, err
+	}
+	return parse(files)
+}
+
+// Change changes the queue and writes back the requests that differ. Like
+// Update, it may call change more than once and writes nothing when it fails.
+func (s *Store) Change(message string, now time.Time, change func(*Queue) error) error {
+	return s.Update(message, now, func(files Files) (Files, error) {
+		q, err := parse(files)
+		if err != nil {
+			return nil, err
+		}
+		before := maps.Clone(q.off)
+		if err := change(q); err != nil {
+			return nil, err
+		}
+		changed := Files{}
+		if off := q.OffAt(now); !maps.Equal(off, before) {
+			if changed[offFile], err = request.Encode(off); err != nil {
+				return nil, err
+			}
+		}
+		for _, r := range q.Requests {
+			data, err := request.Encode(r)
+			if err != nil {
+				return nil, err
+			}
+			if name := fileOf(r.ID); string(files[name]) != string(data) {
+				changed[name] = data
+			}
+		}
+		return changed, nil
+	})
+}
+
+func fileOf(id int) string { return requestDir + strconv.Itoa(id) + ".json" }
+
+func parse(files Files) (*Queue, error) {
+	off, err := parseOff(files)
+	if err != nil {
+		return nil, err
+	}
+	q := &Queue{broken: map[int]error{}, off: off}
+	for name, data := range files {
+		if !strings.HasPrefix(name, requestDir) {
+			continue
+		}
+		id, err := strconv.Atoi(strings.TrimSuffix(path.Base(name), ".json"))
+		if err != nil || fileOf(id) != name {
+			return nil, fmt.Errorf("the queue holds %s, which is not a request", name)
+		}
+		q.last = max(q.last, id)
+		r, err := request.Decode(data)
+		if err == nil && r.ID != id {
+			err = fmt.Errorf("it says it is request %d", r.ID)
+		}
+		if err != nil {
+			q.broken[id] = fmt.Errorf("cannot read %s: %w", name, err)
+			continue
+		}
+		q.Requests = append(q.Requests, r)
+	}
+	slices.SortFunc(q.Requests, func(a, b *request.Request) int { return a.ID - b.ID })
+	return q, nil
+}
+
+// Broken returns why each unreadable request cannot be read, by id.
+func (q *Queue) Broken() []error {
+	var out []error
+	for _, id := range slices.Sorted(maps.Keys(q.broken)) {
+		out = append(out, q.broken[id])
+	}
+	return out
+}
+
+// Get returns the request with that id, or why there is none.
+func (q *Queue) Get(id int) (*request.Request, error) {
+	for _, r := range q.Requests {
+		if r.ID == id {
+			return r, nil
+		}
+	}
+	if err := q.broken[id]; err != nil {
+		return nil, err
+	}
+	return nil, fmt.Errorf("there is no request %d", id)
+}
+
+// Add puts a new request at the end.
+func (q *Queue) Add(spec request.Spec, now time.Time) *request.Request {
+	q.last++
+	r := request.New(q.last, spec, now)
+	q.Requests = append(q.Requests, r)
+	return r
+}

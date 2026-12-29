@@ -1,0 +1,111 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main, 'migration/**', 'spec/**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    # On Windows its PATH has the real git first, not the small program in front
+    # of it that every other shell finds, which doubles each start.
+    shell: bash
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: gofmt
+        run: test -z "$(gofmt -l . | tee /dev/stderr)"
+      - run: go vet ./...
+      - run: go vet -tags devqtest ./... # with what only the tests can set
+
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      jobs: ${{ steps.plan.outputs.jobs }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - id: plan
+        run: |
+          jobs=$(bash .github/tests.sh plan)
+          echo "jobs=$jobs" | tee -a "$GITHUB_OUTPUT"
+
+  test:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.jobs) }}
+    name: ${{ matrix.package }} ${{ matrix.part }}/${{ matrix.parts }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: mksh, the shell of Android
+        if: runner.os == 'Linux'
+        run: command -v mksh || { sudo apt-get update -q && sudo apt-get install -yq mksh; }
+      - run: bash .github/tests.sh run '${{ matrix.package }}' ${{ matrix.part }} ${{ matrix.parts }}
+
+  # The machines have no Go. They take devq from the newest of these releases.
+  publish:
+    needs: [check, test]
+    if: github.repository == 'YgorPerez/devq' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: build
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          mkdir dist
+          GOOS=windows GOARCH=amd64 go build -trimpath -o dist/devq-windows-amd64.exe ./cmd/devq
+          GOOS=linux GOARCH=amd64 go build -trimpath -o dist/devq-linux-amd64 ./cmd/devq
+          cd dist && sha256sum devq-* | tee SHA256SUMS
+      - name: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "build-$GITHUB_RUN_NUMBER" dist/devq-windows-amd64.exe dist/devq-linux-amd64 dist/SHA256SUMS --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --latest --title "devq, build $GITHUB_RUN_NUMBER" --notes "Built from $GITHUB_SHA after its tests passed."
