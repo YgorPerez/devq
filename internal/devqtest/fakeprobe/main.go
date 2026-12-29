@@ -20,7 +20,13 @@ func main() {
 		if os.Getenv("FAKE_WRONG_LANE") != "" {
 			os.Args[3] = "wrong"
 		}
-		fmt.Printf(`{"device":%q,"available":true}`+"\n", os.Args[3])
+		if os.Getenv("FAKE_INVALID") == "syntax" {
+			fmt.Println("PRIVATE-INVALID")
+		} else if os.Getenv("FAKE_INVALID") != "" {
+			fmt.Printf(`{"device":%q,"available":true} PRIVATE-INVALID`+"\n", os.Args[3])
+		} else {
+			fmt.Printf(`{"device":%q,"available":true}`+"\n", os.Args[3])
+		}
 		var b [1]byte
 		os.Stdin.Read(b[:])
 		fmt.Fprintln(f, "stop", os.Args[2])
@@ -30,10 +36,17 @@ func main() {
 		os.Exit(1)
 	}
 	if path := os.Getenv("FAKE_REMOTE_PRESS"); path != "" {
+		f, err := os.OpenFile(path+".calls", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+		if err != nil {
+			os.Exit(1)
+		}
+		if _, err := fmt.Fprintln(f, os.Args[1]); err != nil || f.Close() != nil {
+			os.Exit(1)
+		}
 		if err := os.WriteFile(path, []byte("EV_KEY KEY_PLAY DOWN"), 0600); err != nil {
 			os.Exit(1)
 		}
-		time.Sleep(time.Second)
+		time.Sleep(16 * time.Second)
 	}
 	if dir := os.Getenv("FAKE_PAIR_DIR"); dir != "" {
 		name := os.Args[1]

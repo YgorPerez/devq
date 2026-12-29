@@ -144,14 +144,18 @@ func TestHumanInputDuringPreflight(t *testing.T) {
 	w := devqtest.New(t)
 	d := w.Device("tcl")
 	m := w.Machine("WIN")
+	w.Device("redmi")
 	d.Open("com.example.tv/.Input")
 	m.OK("grant", "tcl", "busy", "--actor", "agent-5")
-	evidence(t, m, fields{"tcl": fields{"at": w.Now, "profile": true}}, true)
-	id := strings.TrimSpace(m.OKInput(valid(fields{"apps": []string{"com.example.app"}, "requirements": fields{"profile": true}}), "submit", "-"))
+	evidence(t, m, fields{"redmi": fields{"at": w.Now, "profile": true}, "tcl": fields{"at": w.Now, "profile": true}}, true)
+	id := strings.TrimSpace(m.OKInput(valid(fields{"second_device": "redmi", "apps": []string{"com.example.app"}, "requirements": fields{"profile": true}}), "submit", "-"))
 	m.OK("next", "--device", "tcl")
 	w.SetClock(w.Now.Add(time.Minute))
 	m.Env = append(m.Env, `FAKE_FACTS={"profile":true}`, "FAKE_REMOTE_PRESS="+d.Path("physical"))
 	refused(t, m.Run("session", "open", id), 5, "human input")
+	if calls := strings.Fields(d.Get("physical.calls")); len(calls) != 1 {
+		t.Fatalf("probes after takeover: %v", calls)
+	}
 	if d.Get("human") == "" {
 		t.Error("takeover during preflight did not revoke the earlier grant")
 	}

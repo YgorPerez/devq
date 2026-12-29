@@ -82,7 +82,7 @@ func (l Lane) unavailable(s request.Spec, now time.Time) string {
 	switch {
 	case l.At.IsZero() || l.At.After(now):
 		return "availability unknown"
-	case now.Sub(l.At) >= 5*time.Minute:
+	case !Fresh(l.At, now):
 		return "stale availability"
 	case !l.Available:
 		return "unavailable"

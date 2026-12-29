@@ -1,6 +1,7 @@
 package session
 
 import (
+	"bufio"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,7 +27,7 @@ type laneProcess struct {
 func (h *holder) startLane(inv preflight.Inventory, s request.Spec) error {
 	m := h.state.Mixed
 	lane, ok := inv.Emulators[m.Lane]
-	if !ok || lane.At.After(h.now()) || h.now().Sub(lane.At) >= 5*time.Minute || lane.Device != m.Simulated || !lane.Available || !filepath.IsAbs(inv.MixedRunner) {
+	if !ok || !preflight.Fresh(lane.At, h.now()) || lane.Device != m.Simulated || !lane.Available || !filepath.IsAbs(inv.MixedRunner) {
 		return errors.New("reserved emulator lane unavailable")
 	}
 	start := h.now()
@@ -46,29 +47,40 @@ func (h *holder) startLane(inv preflight.Inventory, s request.Spec) error {
 	}
 	l := &laneProcess{cmd: cmd, input: input, done: make(chan struct{})}
 	h.lane = l
-	ready := make(chan preflight.Lane, 1)
+	ready := make(chan *preflight.Lane, 1)
 	go func() {
-		var fresh preflight.Lane
-		if json.NewDecoder(io.LimitReader(out, 1<<20)).Decode(&fresh) == nil {
+		var fresh *preflight.Lane
+		// One newline-delimited object, without waiting for the live adapter to exit.
+		const maxFrame = 1 << 20
+		frame, err := bufio.NewReader(io.LimitReader(out, maxFrame+1)).ReadBytes('\n')
+		if err == nil && len(frame) <= maxFrame && json.Unmarshal(frame, &fresh) == nil {
 			ready <- fresh
+		} else {
+			ready <- nil
 		}
 		l.err = cmd.Wait()
 		close(l.done)
 	}()
 	select {
-	case <-l.done:
-		return errors.New("emulator lane disconnected during startup")
+	case <-h.links[0].lock.failed:
+		return h.links[0].lock.failure
 	case <-h.links[0].lock.human:
 		return h.humanInput()
-	case <-h.links[0].lock.ended:
-		return errors.New("physical connection lost during emulator startup")
 	case <-time.After(min(30*time.Second, h.state.LeaseUntil.Sub(start))):
 		return errors.New("emulator startup timed out")
 	case fresh := <-ready:
+		if fresh == nil {
+			return errors.New("malformed emulator lane readiness response")
+		}
+		select {
+		case <-l.done:
+			return errors.New("emulator lane disconnected during startup")
+		default:
+		}
 		if fresh.At.IsZero() {
 			fresh.At = h.now()
 		}
-		if !fresh.Available || fresh.Device != m.Simulated || fresh.At.Before(start) || fresh.At.After(h.now()) || !h.now().Before(h.state.LeaseUntil) {
+		if !fresh.Available || fresh.Device != m.Simulated || fresh.At.Before(start) || !preflight.Fresh(fresh.At, h.now()) || !h.now().Before(h.state.LeaseUntil) {
 			return errors.New("emulator lane identity or readiness unverified")
 		}
 		inv.Devices[m.Simulated] = fresh.Facts

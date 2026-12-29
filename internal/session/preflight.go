@@ -70,13 +70,30 @@ func (h *holder) observe(inv *preflight.Inventory, pkg string, links ...*hold) e
 	inv.Devices = map[string]preflight.Facts{}
 	for _, x := range links {
 		name := x.device.Name
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		if err := h.humanInput(); err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), min(15*time.Second, h.state.LeaseUntil.Sub(h.now())))
+		for _, held := range h.links {
+			go func() {
+				select {
+				case <-ctx.Done():
+				case <-held.lock.human:
+					cancel()
+				case <-held.lock.failed:
+					cancel()
+				}
+			}()
+		}
 		cmd := exec.CommandContext(ctx, inv.Probe, name, pkg)
 		cmd.Env = adapterEnv(x)
 		cmd.WaitDelay = time.Second
 		proc.Hide(cmd)
 		data, err := cmd.Output()
 		cancel()
+		if input := h.humanInput(); input != nil {
+			return input
+		}
 		if err != nil {
 			return fmt.Errorf("%s: keeper prerequisite probe failed: %w", name, err)
 		}
@@ -134,7 +151,7 @@ func (h *holder) pair(name, peer string) error {
 	}
 	for _, n := range []string{name, peer} {
 		f := inv.Devices[n]
-		if f.Pairing == nil || *f.Pairing || f.Peer != "" || f.Dedicated == nil || !*f.Dedicated || f.PreservesData == nil || !*f.PreservesData || f.At.After(h.now()) || h.now().Sub(f.At) >= 5*time.Minute {
+		if f.Pairing == nil || *f.Pairing || f.Peer != "" || f.Dedicated == nil || !*f.Dedicated || f.PreservesData == nil || !*f.PreservesData || !preflight.Fresh(f.At, h.now()) {
 			return fmt.Errorf("%s: verify a free dedicated endpoint without logout, data loss or replacing an existing pair", n)
 		}
 	}
@@ -161,6 +178,10 @@ func (h *holder) setupPair(path string, a, b *hold) error {
 	go func() {
 		select {
 		case <-ctx.Done():
+		case <-a.lock.failed:
+			cancel()
+		case <-b.lock.failed:
+			cancel()
 		case <-a.lock.human:
 			cancel()
 		case <-b.lock.human:
@@ -205,7 +226,7 @@ func (h *holder) checkCleanup(name, app string) error {
 			return err
 		}
 		facts := inv.Devices[name]
-		if !facts.At.After(h.now()) && facts.Apps[app].Disposable {
+		if preflight.Fresh(facts.At, h.now()) && facts.Apps[app].Disposable {
 			return nil
 		}
 	}

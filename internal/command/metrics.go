@@ -2,6 +2,7 @@ package command
 
 import (
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/YgorPerez/devq/internal/request"
@@ -131,6 +132,15 @@ func metrics(e env, args []string) error {
 	if err != nil {
 		return err
 	}
+	// Outage notices have no request transition row. Count only durable
+	// acknowledgements, keyed by opaque submission and incident IDs.
+	outages := map[string]int{}
+	for receipt := range q.Sent {
+		if rest, ok := strings.CutPrefix(receipt, "outage-"); ok && strings.HasSuffix(rest, "-requester") {
+			id, _, _ := strings.Cut(rest, "-")
+			outages[id]++
+		}
+	}
 	notices := map[int]int{}
 	owners := map[int]int{}
 	for _, row := range rows {
@@ -161,7 +171,7 @@ func metrics(e env, args []string) error {
 				targets[name] = &targetMetrics{Seconds: map[string]int64{}, Reasons: map[string]int64{}}
 			}
 			targets[name].add(r, events, q.now)
-			targets[name].Notices += notices[r.ID] + owners[r.ID]
+			targets[name].Notices += notices[r.ID] + owners[r.ID] + outages[eventID(r)]
 			targets[name].OwnerNotices += owners[r.ID]
 		}
 		for _, events := range grouped {

@@ -144,3 +144,35 @@ func TestMixedHardwareStaysPending(t *testing.T) {
 		evidence(t, m, fields{"redmi": facts, "tcl": facts}, true)
 	}
 }
+
+func TestMalformedReadiness(t *testing.T) {
+	for _, mode := range []string{"syntax", "trailing"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			w := devqtest.New(t)
+			w.Device("redmi")
+			m := w.Machine("WIN")
+			evidence(t, m, nil, true)
+			id := mixedRequest(t, m, "redmi")
+			m.OK("guard", "off", "tcl")
+			mixedConfig(t, m, "tcl", w)
+			m.OK("next", "--device", "redmi", "--mixed", id)
+			m.Env = append(m.Env, "FAKE_FACTS={}", "FAKE_LANE="+filepath.Join(m.Home(), "lane"), "FAKE_INVALID="+mode)
+			res := m.Run("session", "open", id)
+			refused(t, res, 1, "malformed")
+			if strings.Contains(res.Stderr, "PRIVATE") {
+				t.Fatal("leaked adapter output")
+			}
+		})
+	}
+}
+
+func TestMonitorUnavailable(t *testing.T) {
+	t.Parallel()
+	w := devqtest.New(t)
+	w.Device("tcl").Set("no-monitor", "1")
+	m := w.Machine("WIN")
+	id := queue(t, m, nil)
+	m.OK("next", "--device", "tcl")
+	refused(t, m.Run("session", "open", id, "--app", "com.example.app"), 1, "physical input monitor failed")
+}

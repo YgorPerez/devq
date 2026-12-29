@@ -24,10 +24,11 @@ const wakeMessage = "The test device %s has work and you are its keeper. Follow 
 
 // looked is what the last look at a device found.
 type looked struct {
-	released time.Time
-	at       time.Time
-	inUse    string // why a person uses it, or who holds its lock
-	err      error
+	humanUntil time.Time
+	released   time.Time
+	at         time.Time
+	inUse      string // why a person uses it, or who holds its lock
+	err        error
 }
 
 // wakeKeepers wakes the keeper of each device that has work and nobody at work.
@@ -49,7 +50,7 @@ func (w *watcher) wakeKeepers(o *opened, q *store.Queue) {
 	}
 	for _, name := range slices.Sorted(maps.Keys(w.state.Away)) {
 		if w.primary() { // the standby is often away from home
-			w.trouble(outOfReach.of(name), awayLimit, "%s is out of reach and requests wait for it. Turn it on, check its network and that it allows debugging. It said: %s", name, w.state.Away[name])
+			w.outage(q, name)
 		}
 	}
 }
@@ -307,6 +308,7 @@ func (w *watcher) look(name string, released time.Time) looked {
 	l.released = released
 	var v session.Verdict
 	if v, l.err = session.Look(name, released); v.InUse {
+		l.humanUntil = v.HumanUntil
 		l.inUse = strings.Join(v.Why, "; ")
 	}
 	if l.err == nil {

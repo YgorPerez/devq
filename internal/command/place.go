@@ -136,12 +136,18 @@ func (o *opened) place(keeper string) (away map[string]string, err error) {
 	return nil, nil
 }
 
+const recentInput = "recent human input"
+
 // away adds the devices that the Owner uses by hand to those out of reach, with
 // the reason as order.Missing words it.
 func (q *queue) away(outOfReach map[string]string) map[string]string {
 	away := map[string]string{}
 	for d, why := range outOfReach {
-		away[d] = "out of reach: " + why
+		if why == recentInput {
+			away[d] = why
+		} else {
+			away[d] = "out of reach: " + why
+		}
 	}
 	for d, off := range q.OffAt(q.now) {
 		away[d] = byHand(off)
@@ -188,6 +194,9 @@ func (o *opened) awayNow(incidents map[string]store.Incident) map[string]string 
 		i := slices.IndexFunc(serving, func(s *store.Sign) bool { return s.ServesDevice(d) })
 		if i < 0 {
 			continue
+		}
+		if until := serving[i].HumanUntil[d]; !o.now.Before(serving[i].At) && o.now.Before(until) {
+			away[d] = recentInput
 		}
 		if why, is := serving[i].Away[d]; is {
 			if incident, ok := serving[i].Recovery[d]; ok {

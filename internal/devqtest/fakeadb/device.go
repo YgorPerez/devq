@@ -272,6 +272,10 @@ func holdLock(d fakedevice.Folder) {
 			case line, ok = <-lines:
 			case <-time.After(50 * time.Millisecond):
 				ok = d.Online()
+				if monitor && d.Get("no-monitor") != "" {
+					fmt.Println("NOINPUT")
+					monitor = false
+				}
 				if event := d.Get("physical"); monitor && event != "" {
 					fmt.Println("/dev/input/event2: " + event)
 					d.Remove("physical")
@@ -289,6 +293,10 @@ func holdLock(d fakedevice.Folder) {
 				began = true
 				fmt.Println(said)
 			case line == "monitor":
+				if d.Get("no-monitor") != "" {
+					fmt.Println("NOINPUT")
+					continue
+				}
 				monitor = true
 				fmt.Println("OK")
 			case strings.HasPrefix(line, "yield "):
@@ -307,6 +315,9 @@ func holdLock(d fakedevice.Folder) {
 				fmt.Println("OK")
 			}
 			if !ok || line == "bye" {
+				if d.Get("slow-drop") != "" {
+					time.Sleep(2 * time.Second)
+				}
 				d.Remove("owner")
 				if began {
 					d.Remove("undo")

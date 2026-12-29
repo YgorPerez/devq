@@ -287,3 +287,29 @@ func TestLegacyFireAudio(t *testing.T) {
 		})
 	}
 }
+
+func TestMonitorFailureEndsRunEvenIfKillFails(t *testing.T) {
+	t.Parallel()
+	w := devqtest.New(t)
+	d, m := w.Device("tcl"), w.Machine("WIN")
+	m.Env = append(m.Env, "DEVQ_FAIL_MONITOR_KILL=1")
+	id := opened(t, m, "quiet=true")
+	m.OK("session", "begin", id)
+	d.Set("no-monitor", "1")
+	d.Until("lock input closed", func() bool { return d.Get("owner") == "" })
+	ends(t, m.Run("session", "close", "tcl"), 0, "physical input monitor failed", "could not terminate connection", "spoiled")
+}
+
+func TestMonitorCleanupBoundedOnRepeatedKillFailure(t *testing.T) {
+	t.Parallel()
+	w := devqtest.New(t)
+	d, m := w.Device("tcl"), w.Machine("WIN")
+	m.Env = append(m.Env, "DEVQ_FAIL_MONITOR_KILL=1", "DEVQ_LOCK_DROP_TIMEOUT=100ms")
+	id := opened(t, m, "quiet=true")
+	m.OK("session", "begin", id)
+	d.Set("slow-drop", "1")
+	d.Set("no-monitor", "1")
+	d.Until("monitor stopped", func() bool { return strings.Contains(m.Run("session", "status", "tcl").Stdout, "ended_early") })
+	ends(t, m.Run("session", "close", "tcl"), 0, "physical input monitor failed", "lock cleanup uncertain", "spoiled")
+	d.Until("remote shell finally exited", func() bool { return d.Get("owner") == "" })
+}

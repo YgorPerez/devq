@@ -237,9 +237,10 @@ func peersIn(lines []string) []string {
 
 // Verdict says whether a person uses a device.
 type Verdict struct {
-	Device string   `json:"device"`
-	InUse  bool     `json:"in_use"`
-	Why    []string `json:"why"`
+	HumanUntil time.Time `json:"-"`
+	Device     string    `json:"device"`
+	InUse      bool      `json:"in_use"`
+	Why        []string  `json:"why"`
 	// Unclear means that a signal could not be read and the device therefore
 	// counts as in use.
 	Unclear bool     `json:"unclear,omitempty"`
@@ -292,6 +293,7 @@ func (l *link) judge(s *sight, tests []string, released, now time.Time) Verdict 
 
 	awake := s.wakefulness == "Awake"
 	if s.call {
+		v.HumanUntil = now.Add(touchCounts)
 		counts(0, "a phone call")
 	}
 	// A home screen plays previews by itself; a person who watches one touched
@@ -315,6 +317,9 @@ func (l *link) judge(s *sight, tests []string, released, now time.Time) Verdict 
 		if s.input == nil {
 			unclear(0, "cannot tell when somebody last touched it")
 		} else if !ours && *s.input < touchCounts {
+			if !s.call {
+				v.HumanUntil = now.Add(touchCounts - *s.input)
+			}
 			counts(0, "somebody touched it %d seconds ago", int(*s.input/time.Second))
 		}
 		if len(s.front) == 0 {
@@ -339,7 +344,10 @@ func (l *link) judge(s *sight, tests []string, released, now time.Time) Verdict 
 	// previously released HDMI session reclaim the device on that evidence.
 	if !s.human.IsZero() && !released.After(s.human) {
 		released = time.Time{}
-		if now.Sub(s.human) < touchCounts {
+		if !s.human.After(now) && now.Sub(s.human) < touchCounts {
+			if until := s.human.Add(touchCounts); until.After(v.HumanUntil) {
+				v.HumanUntil = until
+			}
 			counts(0, "human input on the device")
 		}
 	}

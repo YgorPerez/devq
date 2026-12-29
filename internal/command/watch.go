@@ -52,18 +52,19 @@ const (
 // nothing in that time, so it neither takes over nor gives up on a keeper that
 // had no chance to speak. No two machines' clocks are compared.
 type watchState struct {
-	Recovery map[string]store.Incident `json:"recovery,omitempty"`
-	Watched  time.Duration             `json:"watched"`
-	Lost     time.Duration             `json:"lost"` // how long the queue has been out of reach
-	Signs    map[string]seenSign       `json:"signs"`
-	Late     map[int]lateLease         `json:"late"`              // by request
-	Keepers  map[string]*woken         `json:"keepers"`           // by device
-	Problems map[problem]*trouble      `json:"problems"`          // what the Owner knows or will hear
-	Away     map[string]string         `json:"away"`              // the devices out of reach, and why
-	Refused  *time.Duration            `json:"refused,omitempty"` // since when T3 has taken no message at all
-	Mute     bool                      `json:"mute"`              // nor the last alert
-	Said     store.Sign                `json:"said"`              // this machine's own last sign
-	SaidAt   time.Duration             `json:"said_at"`
+	PendingConnections []store.Event             `json:"pending_connections,omitempty"`
+	Recovery           map[string]store.Incident `json:"recovery,omitempty"`
+	Watched            time.Duration             `json:"watched"`
+	Lost               time.Duration             `json:"lost"` // how long the queue has been out of reach
+	Signs              map[string]seenSign       `json:"signs"`
+	Late               map[int]lateLease         `json:"late"`              // by request
+	Keepers            map[string]*woken         `json:"keepers"`           // by device
+	Problems           map[problem]*trouble      `json:"problems"`          // what the Owner knows or will hear
+	Away               map[string]string         `json:"away"`              // the devices out of reach, and why
+	Refused            *time.Duration            `json:"refused,omitempty"` // since when T3 has taken no message at all
+	Mute               bool                      `json:"mute"`              // nor the last alert
+	Said               store.Sign                `json:"said"`              // this machine's own last sign
+	SaidAt             time.Duration             `json:"said_at"`
 }
 
 // seenSign is the last sign of another machine.
@@ -91,11 +92,13 @@ type woken struct {
 }
 
 type trouble struct {
-	Since time.Duration `json:"since"`
-	After time.Duration `json:"after"` // how long it may last before the Owner hears of it
-	Text  string        `json:"text"`
-	Told  bool          `json:"told"`
-	seen  time.Time     // the pass that last met it
+	deferOwner bool
+	Pending    bool          `json:"pending,omitempty"`
+	Since      time.Duration `json:"since"`
+	After      time.Duration `json:"after"` // how long it may last before the Owner hears of it
+	Text       string        `json:"text"`
+	Told       bool          `json:"told"`
+	seen       time.Time     // the pass that last met it
 }
 
 type watcher struct {
@@ -245,6 +248,9 @@ func (w *watcher) load() error {
 		}
 	}
 	for key, problem := range s.Problems {
+		if problem.Pending {
+			w.uncertain(key)
+		}
 		if key.is(outOfReach) || key.is(blindLook) {
 			_, name, _ := strings.Cut(string(key), " ")
 			problem.Text = "The watcher could not check " + name + " before restart. Check its connection and debugging permissions."
@@ -474,11 +480,17 @@ func (w *watcher) stuck() []string {
 func (w *watcher) say(o *opened) error {
 	sign := store.Sign{Machine: w.here, At: w.now(), Standby: !w.primary(), Serves: w.serves,
 		Recovery: maps.Clone(w.state.Recovery), Away: maps.Clone(w.state.Away), Stuck: w.stuck(), Mute: w.primary() && w.state.Mute}
+	sign.HumanUntil = map[string]time.Time{}
+	for d, l := range w.looks {
+		if l.err == nil && sign.At.Before(l.humanUntil) && !sign.At.Before(l.at) && w.servesDevice(d) {
+			sign.HumanUntil[d] = l.humanUntil
+		}
+	}
 	if !w.primary() && !w.gone {
 		sign.Only = w.served()
 	}
 	said := w.state.Said
-	news := !maps.Equal(sign.Recovery, said.Recovery) || sign.Serves != said.Serves || sign.Mute != said.Mute || !maps.Equal(sign.Away, said.Away) ||
+	news := !maps.Equal(sign.HumanUntil, said.HumanUntil) || !maps.Equal(sign.Recovery, said.Recovery) || sign.Serves != said.Serves || sign.Mute != said.Mute || !maps.Equal(sign.Away, said.Away) ||
 		!slices.Equal(sign.Only, said.Only) || !slices.Equal(sign.Stuck, said.Stuck)
 	due := w.serves && w.state.Watched-w.state.SaidAt >= signEvery
 	if !news && !due {
@@ -657,25 +669,39 @@ func (w *watcher) solved(key problem) {
 	}
 }
 
-// tell sends the Owner what has lasted too long. An alert is noted after the
-// call: when the watcher is killed in between, two are better than none.
+func (w *watcher) uncertain(key problem) {
+	w.log.printf("Delivery of alert %s uncertain; inspect T3 before acting. If absent, notify the Owner manually. Automatic resend is disabled for this incident.", key)
+}
+
+// T3 cannot deduplicate an accepted send after a crash. Only a definite
+// refusal releases the durable intent for retry.
 func (w *watcher) tell() {
 	for _, key := range slices.Sorted(maps.Keys(w.state.Problems)) {
 		t := w.state.Problems[key]
-		if key.is(refusedWake) && !t.seen.Equal(w.passed) {
+		if t.deferOwner || (key.is(refusedWake) || key.is(outOfReach)) && !t.seen.Equal(w.passed) {
 			continue // T3 may take it by now
 		}
-		if t.Told || w.state.Watched-t.Since < t.After {
+		if t.Pending || t.Told || w.state.Watched-t.Since < t.After {
+			continue
+		}
+		t.Pending = true
+		if err := w.save(); err != nil {
+			t.Pending = false
+			w.log.printf("cannot record alert intent: %v", err)
 			continue
 		}
 		err := w.message(w.settings.Owner, fmt.Sprintf("Alert for the Owner from the device queue on %s. %s", w.here, t.Text))
 		if err != nil {
 			w.log.printf("the alert for the Owner: %v", err)
-			if !errors.As(err, new(t3.Unsure)) {
-				w.state.Mute = true
+			if errors.As(err, new(t3.Unsure)) {
+				w.uncertain(key)
 				continue
 			}
+			t.Pending = false
+			w.state.Mute = true
+			continue
 		}
+		t.Pending = false
 		w.log.printf("Told the Owner: %s", t.Text)
 		t.Told = true
 		if err := w.save(); err != nil {

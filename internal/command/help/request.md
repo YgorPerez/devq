@@ -12,7 +12,7 @@ devq fetch 7                            # its recordings and logs
 
 `devq wait 7 8` shares one poll and returns both results in order. The first nonzero outcome wins. Use `devq wait 7 8 --events` for one JSON event per line. Save each `cursor` after processing it. Restart with the same IDs and `--after <cursor>`. Use `devq history 7 8` for the last 30 days and `devq show 7` for the full result.
 
-On a machine with T3 watcher settings, add `--notify <requester-thread>` to send actionable updates. Keep that thread ID private. Start before publication and resume with the same flag after a restart. The waiter handles release notices for subscribed requests. If delivery is uncertain, check the thread before acting.
+On a machine with T3 watcher settings, add `--notify <requester-thread>` to send actionable updates. Keep that thread ID private. Start before publication and resume with the same flag after a restart. The waiter handles release notices and prolonged connection outages for subscribed requests. Keep it running so the watcher can confirm requester delivery before escalating device access problems to the Owner. If delivery is uncertain, check the thread before acting.
 
 ## From any client
 

@@ -20,13 +20,14 @@ const requestDir = "requests/"
 
 // Queue is every request at one moment.
 type Queue struct {
-	Sent     map[string]bool // acknowledged notice receipts by cursor and role
-	Grants   map[string]Grant
-	Events   []Event
-	Requests []*request.Request // by id, which is the order of arrival
-	broken   map[int]error      // requests this devq cannot read
-	off      map[string]Off     // by device; OffAt leaves out what is over
-	last     int                // the highest id in use
+	Subscribed map[string]bool // requester subscriptions by receipt path
+	Sent       map[string]bool // acknowledged notice receipts by cursor and role
+	Grants     map[string]Grant
+	Events     []Event
+	Requests   []*request.Request // by id, which is the order of arrival
+	broken     map[int]error      // requests this devq cannot read
+	off        map[string]Off     // by device; OffAt leaves out what is over
+	last       int                // the highest id in use
 }
 
 // Load reads the queue.
@@ -106,6 +107,7 @@ func parse(files Files) (*Queue, error) {
 		return nil, err
 	}
 	q := &Queue{broken: map[int]error{}, off: off}
+	q.Subscribed = map[string]bool{}
 	q.Grants = map[string]Grant{}
 	if data, ok := files["grants.json"]; ok {
 		if err := json.Unmarshal(data, &q.Grants); err != nil {
@@ -122,8 +124,13 @@ func parse(files Files) (*Queue, error) {
 	}
 	q.Sent = map[string]bool{}
 	for name, data := range files {
-		if cursor, ok := strings.CutPrefix(name, "receipts/"); ok && string(data) == "sent" {
-			q.Sent[cursor] = true
+		if cursor, ok := strings.CutPrefix(name, "receipts/"); ok {
+			switch string(data) {
+			case "sent":
+				q.Sent[cursor] = true
+			case "requester":
+				q.Subscribed[name] = true
+			}
 		}
 		if !strings.HasPrefix(name, requestDir) {
 			continue

@@ -3,7 +3,6 @@ package command
 import (
 	"crypto/sha256"
 	"fmt"
-	"maps"
 	"slices"
 	"time"
 
@@ -196,39 +195,56 @@ func stage(e env, args []string) error {
 // One observation per probe, independent of how many requests need the device.
 func (w *watcher) recordConnections(o *opened, before map[string]store.Incident) error {
 	after := w.state.Recovery
-	if maps.Equal(before, after) {
-		return nil
-	}
 	role := "primary"
 	if !w.primary() {
 		role = "standby"
 	}
-	return o.store.Change("Record connection checks", o.now, func(q *store.Queue) error {
-		for _, name := range device.Names() {
-			prev, current := before[name], after[name]
-			if prev == current {
-				continue
+
+	for _, name := range device.Names() {
+		prev, current := before[name], after[name]
+		if prev == current {
+			continue
+		}
+		reason := current.Failure
+		id := current.ID
+		at := current.Checked
+		if id == "" {
+			id = prev.ID
+			at = o.now
+			reason = "no_longer_needed"
+			if l, ok := w.looks[name]; ok && l.err == nil && l.at.After(prev.Checked) {
+				reason = "reconnected"
 			}
-			reason := current.Failure
-			id := current.ID
-			at := current.Checked
-			if id == "" {
-				id = prev.ID
-				at = o.now
-				reason = "no_longer_needed"
-				if l, ok := w.looks[name]; ok && l.err == nil && l.at.After(prev.Checked) {
-					reason = "reconnected"
-				}
-			}
-			if id == "" {
-				continue
-			}
-			hash := sha256.Sum256([]byte(id))
-			event := store.Event{ID: fmt.Sprintf("%x", hash[:12]), At: at, Target: name, Stage: "connection", Reason: reason, Role: role, Version: version()}
+		}
+		if id == "" {
+			continue
+		}
+		hash := sha256.Sum256([]byte(id))
+		event := store.Event{ID: fmt.Sprintf("%x", hash[:12]), At: at, Target: name, Stage: "connection", Reason: reason, Role: role, Version: version()}
+		w.state.PendingConnections = append(w.state.PendingConnections, event)
+	}
+	if len(w.state.PendingConnections) == 0 {
+		return nil
+	}
+	return w.flushConnections(o)
+}
+
+// Keep the original observation time across failures. A crash after push
+// can replay the batch, so merge it idempotently on every Git retry.
+func (w *watcher) flushConnections(o *opened) error {
+	if err := w.save(); err != nil {
+		return err
+	}
+	if err := o.store.Change("Record connection checks", o.now, func(q *store.Queue) error {
+		for _, event := range w.state.PendingConnections {
 			if !slices.Contains(q.Events, event) {
 				q.Events = append(q.Events, event)
 			}
 		}
 		return nil
-	})
+	}); err != nil {
+		return err
+	}
+	w.state.PendingConnections = nil
+	return nil
 }

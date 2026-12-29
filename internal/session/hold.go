@@ -86,8 +86,7 @@ func Hold(in io.Reader, out io.WriteCloser, problems io.Writer) error {
 				}
 			}
 			err = errors.Join(err, h.stopLane())
-			h.release()
-			return err
+			return errors.Join(err, h.release())
 		}
 		reply(answer{State: &h.state})
 		h.run(listener)
@@ -288,8 +287,8 @@ func (h *holder) run(listener net.Listener) {
 			select {
 			case <-x.lock.human:
 				h.end("human input on "+x.device.Name, false)
-			case <-x.lock.ended:
-				h.end(fmt.Sprintf("the connection to %s dropped", x.device.Name), true)
+			case <-x.lock.failed:
+				h.end(x.lock.reason(x.device.Name), true)
 			case <-h.done:
 			}
 		}()
@@ -330,6 +329,8 @@ func (h *holder) serve(c net.Conn) {
 func (h *holder) humanInput() error {
 	for _, x := range h.links {
 		select {
+		case <-x.lock.failed:
+			return x.lock.failure
 		case <-x.lock.human:
 			return &InUse{Verdict{Device: x.device.Name, InUse: true, Why: []string{"human input"}}}
 		default:
@@ -341,17 +342,19 @@ func (h *holder) humanInput() error {
 func (h *holder) follow(o Order) answer {
 	h.endWithLease() // nothing is done after it, however late the timer is
 	if o.Do != "close" && o.Do != "end" {
+		// Expiry releases the locks before publishing the report. Preserve
+		// that final reason instead of treating normal EOF as a new failure.
+		select {
+		case <-h.done:
+			return failure(&Ended{h.state.Report})
+		default:
+		}
 		if err := h.humanInput(); err != nil {
 			return failure(err)
 		}
 	}
 	if o.Do == "status" { // also while a long order runs
-		select {
-		case <-h.done:
-			return failure(&Ended{h.state.Report})
-		default:
-			return answer{}
-		}
+		return answer{}
 	}
 	if o.Do == "close" {
 		return answer{Report: h.end("", false)}
@@ -522,6 +525,9 @@ func (h *holder) end(early string, dropped bool) *Report {
 	}
 	for _, x := range h.links {
 		select {
+		case <-x.lock.failed:
+			early = x.lock.reason(x.device.Name)
+			dropped = true
 		case <-x.lock.human:
 			early = "human input on " + x.device.Name
 		default:
@@ -546,7 +552,9 @@ func (h *holder) end(early string, dropped bool) *Report {
 	if err := h.stopLane(); err != nil {
 		report.Left = append(report.Left, err.Error())
 	}
-	h.release()
+	if err := h.release(); err != nil {
+		report.Left = append(report.Left, err.Error())
+	}
 	h.mu.Lock()
 	h.state.Report = report
 	err := h.state.save()
@@ -560,7 +568,7 @@ func (h *holder) end(early string, dropped bool) *Report {
 
 func (x *hold) gone() bool {
 	select {
-	case <-x.lock.ended:
+	case <-x.lock.failed:
 		return true
 	default:
 		return false
@@ -662,15 +670,17 @@ func (l *link) own() int {
 }
 
 // release gives the devices back.
-func (h *holder) release() {
+func (h *holder) release() error {
+	var failure error
 	for _, x := range h.links {
 		if x.lock != nil {
 			if err := x.lock.drop(h.now()); err != nil {
-				fmt.Fprintln(h.problem, "could not record human takeover on", x.device.Name, err)
+				failure = errors.Join(failure, fmt.Errorf("%s: release lock: %w", x.device.Name, err))
 			}
 		}
 		x.stop()
 	}
+	return failure
 }
 
 // stopAgent ends the agent-device daemon of the device's session, if one runs.

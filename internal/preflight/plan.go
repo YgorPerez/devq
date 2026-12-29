@@ -115,7 +115,7 @@ func (inv Inventory) Evaluate(s request.Spec, now time.Time) Plan {
 			switch {
 			case f.At.IsZero() || f.At.After(now) || value == nil:
 				state = "unknown"
-			case now.Sub(f.At) >= 5*time.Minute:
+			case !Fresh(f.At, now):
 				state = "stale"
 			case !*value:
 				state = "incompatible"
@@ -209,4 +209,9 @@ func (p Plan) Require(pool, known bool) error {
 		return fmt.Errorf("%s: refresh keeper evidence or choose a compatible build and target", strings.Join(reasons, ", "))
 	}
 	return nil
+}
+
+// Fresh covers both physical observations and emulator readiness.
+func Fresh(at, now time.Time) bool {
+	return !at.IsZero() && !at.After(now) && now.Sub(at) < 5*time.Minute
 }

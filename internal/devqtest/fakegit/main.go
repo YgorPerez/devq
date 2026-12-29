@@ -25,6 +25,11 @@ func main() {
 	if err := appendLine(os.Getenv("FAKE_GIT_LOG"), strings.Join(os.Args[1:], " ")); err != nil {
 		fail(err)
 	}
+	if path := os.Getenv("FAKE_GIT_BLOCK_PUSH"); path != "" && slices.Contains(os.Args, "push") && strings.HasSuffix(os.Args[len(os.Args)-1], ":refs/heads/queue") {
+		if _, err := os.Stat(path); err == nil {
+			fail(fmt.Errorf("[remote rejected] temporary refusal"))
+		}
+	}
 	if down := os.Getenv("FAKE_GIT_DOWN"); down != "" && slices.ContainsFunc(os.Args, func(arg string) bool {
 		return arg == "ls-remote" || arg == "fetch" || arg == "push"
 	}) {

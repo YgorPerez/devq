@@ -14,7 +14,7 @@ func subscription(r *request.Request) string { return "receipts/" + eventID(r) +
 func (o *opened) subscribe(results []*request.Request) error {
 	paths := store.Files{}
 	for _, r := range results {
-		if r.ReleaseCommit != "" && !r.Settled() {
+		if !r.Settled() {
 			paths[subscription(r)] = []byte("requester")
 		}
 	}
@@ -22,7 +22,7 @@ func (o *opened) subscribe(results []*request.Request) error {
 		return nil
 	}
 	already := errors.New("already subscribed")
-	err := o.store.Update("Route release updates to requester", o.now, func(files store.Files) (store.Files, error) {
+	err := o.store.Update("Route actionable updates to requester", o.now, func(files store.Files) (store.Files, error) {
 		for path := range paths {
 			if files[path] == nil {
 				return paths, nil

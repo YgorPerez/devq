@@ -169,12 +169,18 @@ func (s *eventStream) poll(o *opened, ids []int) ([]*request.Request, error) {
 	}
 	current := &queue{q, o.now}
 	var away map[string]string
+	incidents := map[string]store.Incident{}
 	for _, r := range results {
 		if !r.Open() {
 			continue
 		}
 		if away == nil {
-			away = current.away(o.awayNow(map[string]store.Incident{}))
+			away = current.away(o.awayNow(incidents))
+		}
+		if s.thread != "" {
+			if err := s.notifyOutages(o, r, incidents); err != nil {
+				return nil, err
+			}
 		}
 		if err := o.notifyOffer(current, r, away); err != nil {
 			fmt.Fprintln(o.stderr, "warning:", err)

@@ -6,6 +6,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/YgorPerez/devq/internal/seam"
 )
 
 // Busy says that another session has the device.
@@ -89,11 +91,22 @@ const (
 // lock is the hold on one device.
 type lock struct {
 	*dialogue
-	human chan struct{}
-	said  chan string  // the answers, without those to pings
-	last  atomic.Int64 // when the device last said something, in Unix milliseconds
-	busy  atomic.Bool  // it works on an order and answers nothing else
+	human   chan struct{}
+	failed  chan struct{} // closed after publishing failure, independently of process exit
+	failure error
+	said    chan string  // the answers, without those to pings
+	last    atomic.Int64 // when the device last said something, in Unix milliseconds
+	busy    atomic.Bool  // it works on an order and answers nothing else
 }
+
+func (l *lock) reason(name string) string {
+	if l.failure == connectionEnded {
+		return fmt.Sprintf("the connection to %s dropped", name)
+	}
+	return name + ": " + l.failure.Error()
+}
+
+var connectionEnded = errors.New("the connection ended")
 
 // listen passes on what the device says, until the lock ends.
 func (l *lock) listen() {
@@ -116,19 +129,33 @@ func (l *lock) listen() {
 			continue
 		}
 		if line == "NOINPUT" {
-			l.cmd.Process.Kill()
-			continue
+			l.failure = errors.New("physical input monitor failed")
+			if !l.terminate() {
+				l.failure = errors.New("physical input monitor failed; could not terminate connection")
+			}
+			// Release the remote shell even if Kill failed.
+			if err := l.in.Close(); err != nil {
+				l.failure = errors.Join(l.failure, errors.New("cannot close lock input"))
+			}
+			close(l.failed)
+			for range l.lines {
+			}
+			return
 		}
 		if line != "PONG" {
 			l.said <- line
 		}
 	}
+	l.failure = connectionEnded
+	close(l.failed)
 }
 
 // ping keeps the lock, and ends the connection when the device is silent.
 func (l *lock) ping() {
 	for {
 		select {
+		case <-l.failed:
+			return
 		case <-l.ended:
 			return
 		case <-time.After(pingEvery):
@@ -139,6 +166,10 @@ func (l *lock) ping() {
 		}
 		l.say("ping") // when it fails the lock ends too
 	}
+}
+
+func (l *lock) terminate() bool {
+	return seam.Get("DEVQ_FAIL_MONITOR_KILL") == "" && l.cmd.Process.Kill() == nil
 }
 
 // drop says goodbye and waits until the device let go.
@@ -153,9 +184,15 @@ func (l *lock) drop(now time.Time) error {
 	l.in.Close()
 	select {
 	case <-l.ended:
-	case <-time.After(10 * time.Second):
-		l.cmd.Process.Kill()
-		<-l.ended
+	case <-time.After(seam.Duration("DEVQ_LOCK_DROP_TIMEOUT", 10*time.Second, 10*time.Second)):
+		if !l.terminate() {
+			return errors.Join(err, errors.New("lock cleanup uncertain: cannot terminate connection"))
+		}
+		select {
+		case <-l.ended:
+		case <-time.After(time.Second):
+			return errors.Join(err, errors.New("lock cleanup uncertain: connection did not close"))
+		}
 	}
 	return err
 }
@@ -176,7 +213,7 @@ func (l *link) lock(owner string) (*lock, error) {
 		said, err = d.answer(20 * time.Second)
 	}
 	if err == nil && said == "LOCKED" {
-		k := &lock{dialogue: d, human: make(chan struct{}), said: make(chan string, 8)}
+		k := &lock{dialogue: d, human: make(chan struct{}), failed: make(chan struct{}), said: make(chan string, 8)}
 		k.last.Store(time.Now().UnixMilli())
 		go k.listen()
 		go k.ping()
@@ -212,10 +249,34 @@ func (l *lock) ask(line string, limit time.Duration) (string, error) {
 		l.busy.Store(false)
 	}()
 	if err := l.say(line); err != nil {
+		select {
+		case <-l.failed:
+			return "", l.failure
+		default:
+		}
 		return "", errors.New("the connection ended")
 	}
 	select {
+	case <-l.failed:
+		// A successful yield replies OK and immediately closes the shell.
+		if l.failure == connectionEnded && strings.HasPrefix(line, "yield ") {
+			select {
+			case reply, ok := <-l.said:
+				if ok {
+					return reply, nil
+				}
+			default:
+			}
+		}
+		return "", l.failure
 	case said, ok := <-l.said:
+		select {
+		case <-l.failed:
+			if l.failure != connectionEnded {
+				return "", l.failure
+			}
+		default:
+		}
 		if !ok {
 			return "", errors.New("the connection ended")
 		}

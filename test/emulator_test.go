@@ -149,3 +149,48 @@ func TestEmulatorConnectionFailure(t *testing.T) {
 		t.Fatal(out)
 	}
 }
+
+func TestObservedInputOffersUntilTouchExpires(t *testing.T) {
+	t.Parallel()
+	w := devqtest.New(t)
+	tv := w.Device("tcl")
+	tv.Touched(time.Minute)
+	win, other := w.Machine("WIN"), w.Machine("NOTE")
+	win.SetUpWatch("", "tcl")
+	evidence(t, win, nil, true)
+	evidence(t, other, nil, true)
+	id := queue(t, other, fields{"requirements": fields{"accept_emulation": true, "hardware_independent": true}})
+	lanes(t, other, fields{"tv": fields{"device": "tcl", "available": true, "at": w.Now}})
+	win.Watch()
+	res := other.Run("wait", id, "--limit", "1ms")
+	refused(t, res, 13)
+	contains(t, res.Stderr, "emulator offer tv", "human input")
+	w.SetClock(w.Now.Add(time.Minute))
+	if out := other.OK("show", id); strings.Contains(out, `"lane": "tv"`) || strings.Contains(out, "human input") {
+		t.Fatal("expired touch still advertised")
+	}
+}
+
+func TestActiveCallOffersDespiteOldTouch(t *testing.T) {
+	t.Parallel()
+	w := devqtest.New(t)
+	phone := w.Device("redmi")
+	phone.Touched(20 * time.Minute)
+	phone.Set("calls", "    mCallState=2\n")
+	m := w.Machine("WIN")
+	win := w.Machine("KEEPER")
+	win.SetUpWatch("", "redmi")
+	evidence(t, win, nil, true)
+	evidence(t, m, nil, true)
+	id := queue(t, m, fields{"device": "redmi", "requirements": fields{"accept_emulation": true, "hardware_independent": true}})
+	lanes(t, m, fields{"phone": fields{"device": "redmi", "available": true, "at": w.Now}})
+	win.Watch()
+	res := m.Run("wait", id, "--limit", "1ms")
+	refused(t, res, 13)
+	contains(t, res.Stderr, "emulator offer phone")
+	phone.Set("calls", "    mCallState=0\n")
+	w.Pass(2 * time.Minute)
+	if strings.Contains(m.OK("explain", id), `"lane": "phone"`) {
+		t.Fatal("expired call still advertised")
+	}
+}

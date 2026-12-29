@@ -12,7 +12,7 @@ Before the first installation or migration from a legacy build, supply private s
 {"devices":{"firestick":{"ip":"10.0.0.2"},"redmi":{"ip":"100.64.0.3","serial":"EXAMPLE123"},"tcl":{"ip":"10.0.0.4"}}}
 ```
 
-Follow the [staged rollout and reversal checklist](ROLLOUT.md). Obtain an approved, checksum-verified binary and migration tool from the public `YgorPerez/devq` release. Keep the queue branch and the `files` release in private `YgorPerez/device-queue`. Never publish local configuration. For an existing host, preserve its role and settings. The options below describe initial provisioning.
+Follow the [staged rollout and reversal checklist](ROLLOUT.md). The public `YgorPerez/devq` release contains only executables and their hashes. Verify the approved executable before use. Coordinate the private migration script locally and never publish it. Back up each host first. For missing device entries only, pass local JSON containing just the missing entries under `devices` to `devq install --settings -` on stdin. Preserve existing settings and the backup. Keep the queue branch and the `files` release in private `YgorPerez/device-queue`. Never publish local configuration. For an existing host, preserve its role and settings. The options below describe initial provisioning.
 
 | Role | What it gets |
 | --- | --- |
@@ -198,6 +198,7 @@ It looks at the queue every 30 seconds and wakes a keeper, a T3 thread with a fr
 - **Connection evidence.** `explain`, `show` and `list --json` report `incident`, `failure`, `last_check` and `next_retry` from the serving watcher's latest sign. A connection failure can be `route`, `authorization`, `identity`, `service` or `stale_client`. An expired lease reports `lease`. Check the configured serial and model on an identity failure. A successful reconnect alone cannot confirm restoration.
 - **The guard.** Each pass looks at the guarded adb files. After an SDK update it puts the guard back, with the new program behind it, and logs it.
 - **The Owner's turn.** While `devq guard off` holds a device, no keeper is woken for it and nobody who waits counts as passed over.
+- **Prolonged outages** reach subscribed requesters through `wait --notify` first. Keep the waiter running. The primary allows five minutes of watched time for requester receipts after a 30-minute outage, then escalates device access problems even if the waiter has stopped. Local service and stale client failures stay with subscribed requesters and keepers. Without a subscription the primary retains direct Owner alerts. After a crash or uncertain acknowledgement, inspect T3 and notify the Owner manually only if the alert is absent.
 - **Alerts** go to `owner_thread`, once per problem: a keeper that failed twice, a thread that refuses messages for 10 minutes, T3 on the primary taking no message at all (from the standby), a needed device out of reach for 30 minutes (primary only), a device that the watcher cannot look at for 30 minutes, a guard that cannot be put back for 5 minutes, results that cannot be sent for an hour, `devq release` failing for an hour, a release that no machine took for 2 hours (primary only), a request nobody can read (primary only), and a queue out of reach for 2 hours (primary only).
 
 ### Releases

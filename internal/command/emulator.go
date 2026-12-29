@@ -17,6 +17,8 @@ import (
 	"github.com/YgorPerez/devq/internal/session"
 )
 
+const offerDelay = 10 * time.Minute
+
 // Project this candidate onto its physical keeper before ordinary ranking.
 // A failed ranking or competing push discards the entire projection.
 func (q *queue) reserveMixed(id int, physical string, away map[string]string) (*request.Mixed, error) {
@@ -38,7 +40,7 @@ func (q *queue) reserveMixed(id int, physical string, away map[string]string) (*
 	if peer == physical {
 		peer = r.SecondDevice
 	}
-	if away[peer] == "" && q.now.Sub(r.SubmittedAt) < 10*time.Minute {
+	if away[peer] == "" && q.now.Sub(r.SubmittedAt) < offerDelay {
 		return nil, fmt.Errorf("no emulator offer for %s yet", peer)
 	}
 	offer := preflight.Suggest(r.Spec, []string{peer}, q.now, "mixed", q.reservedLanes())
@@ -114,8 +116,8 @@ func (q *queue) offer(r *request.Request, away map[string]string) *preflight.Off
 		if r.SecondDevice != "" && len(targets) > 1 {
 			return &preflight.Offer{Reason: reason, Unavailable: "both physical endpoints unavailable"}
 		}
-	} else if q.now.Sub(r.SubmittedAt) >= 10*time.Minute {
-		reason = "waiting 10 minutes"
+	} else if q.now.Sub(r.SubmittedAt) >= offerDelay {
+		reason = fmt.Sprintf("waiting %d minutes", offerDelay/time.Minute)
 	} else {
 		return nil
 	}

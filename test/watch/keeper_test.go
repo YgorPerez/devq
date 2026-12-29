@@ -430,3 +430,96 @@ func TestTheWatcherPutsTheGuardBack(t *testing.T) {
 	want(t, "adb in the end", connect(), 1)
 	want(t, "alerts in the end", len(win.Alerts()), 1)
 }
+
+func TestOutageAlertAcceptedBeforeWatcherCrash(t *testing.T) {
+	t.Parallel()
+	w, win, tv := one(t)
+	tv.Drop()
+	queue(t, win, nil)
+	v := win.Watch()
+	w.Passes(28 * time.Minute)
+	release := win.HoldT3()
+	t.Cleanup(release)
+	v.Let(3 * time.Minute)
+	devqtest.Until(t, "T3 accepted alert", func() bool { return len(win.Alerts()) == 1 })
+	v.Kill()
+	release()
+	v = win.Watch()
+	w.Passes(6 * time.Minute)
+	want(t, "alerts", len(win.Alerts()), 1)
+	contains(t, v.Said(), "uncertain", "inspect T3")
+}
+
+func TestSubscribedOutage(t *testing.T) {
+	for _, failure := range []string{"service", "authorization"} {
+		t.Run(failure, func(t *testing.T) {
+			t.Parallel()
+			w, win, tv := one(t)
+			if failure == "authorization" {
+				tv.Set("state-error", "device unauthorized")
+			} else {
+				tv.Set("state-error", "cannot connect to daemon")
+			}
+			id := queue(t, win, nil)
+			wait := func() { refused(t, win.Run("wait", id, "--notify", "requester", "--limit", "1ms"), 13) }
+			wait()
+			win.Watch()
+			w.Passes(32 * time.Minute)
+			want(t, "no premature escalation", len(win.Messages()), 0)
+			wait()
+			wait()
+			w.Pass(time.Minute)
+			messages := win.Messages()
+			if len(messages) == 0 || messages[0].Thread != "requester" {
+				t.Fatal("requester did not hear first")
+			}
+			contains(t, messages[0].Message, "tcl", failure, "devq explain")
+			count := 1
+			if failure == "authorization" {
+				count++
+			}
+			want(t, "one request notice plus necessary action", len(messages), count)
+			want(t, "owner actions", len(win.Alerts()), count-1)
+			contains(t, win.OK("metrics"), `"notices": 1`)
+		})
+	}
+}
+
+func TestAbandonedOutageSubscription(t *testing.T) {
+	t.Parallel()
+	w, win, tv := one(t)
+	tv.Set("state-error", "device unauthorized")
+	id := queue(t, win, nil)
+	refused(t, win.Run("wait", id, "--notify", "requester", "--limit", "1ms"), 13)
+	v := win.Watch()
+	w.Passes(32 * time.Minute)
+	want(t, "requester grace", len(win.Alerts()), 0)
+	v.Kill()
+	win.Watch()
+	w.Passes(12 * time.Minute)
+	want(t, "escalated once", len(win.Alerts()), 1)
+}
+
+func TestReconnectWriteRetriedAcrossRestart(t *testing.T) {
+	t.Parallel()
+	w, win, tv := one(t)
+	tv.Drop()
+	queue(t, win, nil)
+	path := filepath.Join(win.Home(), "block-push")
+	win.WatchGit()
+	win.Env = append(win.Env, "FAKE_GIT_BLOCK_PUSH="+path)
+	v := win.Watch()
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	tv.Return()
+	w.Pass(time.Minute)
+	contains(t, v.Said(), "cannot record connection metrics")
+	v.Kill()
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	win.Watch()
+	w.Pass(time.Minute)
+	contains(t, win.OK("metrics"), `"recoveries": 1`, `"route": 60`)
+}
