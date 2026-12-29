@@ -1,12 +1,16 @@
 package command
 
 import (
+	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"time"
 
+	"github.com/YgorPerez/devq/internal/clock"
 	"github.com/YgorPerez/devq/internal/request"
 	"github.com/YgorPerez/devq/internal/store"
+	"github.com/YgorPerez/devq/internal/t3"
 )
 
 // Exit codes of wait, beside 0 for done.
@@ -29,7 +33,10 @@ func wait(e env, args []string) error {
 	flags := newFlags()
 	every := flags.Duration("every", 20*time.Second, "")
 	limit := flags.Duration("limit", 0, "")
-	id, err := parseID(flags, args)
+	events := flags.Bool("events", false, "")
+	thread := flags.String("notify", "", "")
+	after := flags.String("after", "", "")
+	ids, err := requestIDs(flags, args)
 	if err != nil {
 		return err
 	}
@@ -44,13 +51,19 @@ func wait(e env, args []string) error {
 		return err
 	}
 
+	settings, err := noticeSettings(*thread)
+	if err != nil {
+		return err
+	}
+	stream := *events || *after != "" || *thread != ""
+	s := eventStream{enabled: stream, settings: settings, thread: *thread, after: *after}
 	start := time.Now()
 	var lost time.Time // when the remote went away, or zero
 	for first := true; ; first = false {
-		q, err := o.store.Load()
+		results, err := s.poll(o, ids)
 		var unreachable *store.Unreachable
 		switch {
-		case errors.As(err, &unreachable) && !first:
+		case errors.As(err, &unreachable) && (!first || len(ids) > 1 || stream):
 			if lost.IsZero() {
 				lost = time.Now()
 				fmt.Fprintf(e.stderr, "devq wait: %v\nStill trying.\n", err)
@@ -64,15 +77,30 @@ func wait(e env, args []string) error {
 				lost = time.Time{}
 				fmt.Fprintln(e.stderr, "devq wait: the queue answers again")
 			}
-			r, err := q.Get(id)
-			if err != nil {
-				return err
+			var pending *request.Request
+			for _, r := range results {
+				if !r.Settled() && pending == nil {
+					pending = r
+				}
 			}
-			if r.Settled() {
-				return e.printOutcome(r)
+			if pending == nil {
+				if !stream {
+					var output any = results
+					if len(results) == 1 {
+						output = results[0]
+					}
+					if err := e.printJSON(output); err != nil {
+						return err
+					}
+				}
+				var outcomes []error
+				for _, r := range results {
+					outcomes = append(outcomes, e.outcome(r))
+				}
+				return errors.Join(outcomes...)
 			}
 			if *limit > 0 && time.Since(start) >= *limit {
-				return exitError{exitLimit, fmt.Sprintf("request %d is still %s after %v", id, stateOf(r), *limit)}
+				return exitError{exitLimit, fmt.Sprintf("request %d is still %s after %v", pending.ID, stateOf(pending), *limit)}
 			}
 		}
 		if *limit > 0 && !lost.IsZero() && time.Since(start) >= *limit {
@@ -86,11 +114,136 @@ func wait(e env, args []string) error {
 	}
 }
 
-// printOutcome prints a closed request and ends with the code of its state.
-func (e env) printOutcome(r *request.Request) error {
-	if err := e.printJSON(r); err != nil {
+type eventStream struct {
+	enabled       bool
+	settings      *watchSettings
+	subscribed    bool
+	thread, after string
+}
+
+func noticeSettings(thread string) (*watchSettings, error) {
+	var settings *watchSettings
+	var err error
+	if thread != "" {
+		if err := t3.CheckThread(thread); err != nil {
+			return nil, usageError("requester thread %v", err)
+		}
+		settings, err = readWatchSettings()
+		if err != nil {
+			return nil, err
+		}
+		if settings == nil {
+			return nil, usageError("--notify requires local T3 settings")
+		}
+		if err := settings.server().Check(); err != nil {
+			return nil, err
+		}
+		if thread == settings.Owner {
+			return nil, usageError("the requester must differ from the owner")
+		}
+		if err := t3.CheckThread(settings.Owner); err != nil {
+			return nil, fmt.Errorf("owner thread %w", err)
+		}
+	}
+
+	return settings, nil
+}
+
+func (s *eventStream) poll(o *opened, ids []int) ([]*request.Request, error) {
+	q, err := o.store.Load()
+	if err != nil {
+		return nil, err
+	}
+	results, err := selected(q, ids)
+	if err != nil {
+		return nil, err
+	}
+	o.now, err = clock.Now()
+	if err != nil {
+		return nil, err
+	}
+	if s.enabled {
+		if err := s.emit(o, q, results); err != nil {
+			return nil, err
+		}
+	}
+	current := &queue{q, o.now}
+	var away map[string]string
+	for _, r := range results {
+		if !r.Open() {
+			continue
+		}
+		if away == nil {
+			away = current.away(o.awayNow(map[string]store.Incident{}))
+		}
+		if err := o.notifyOffer(current, r, away); err != nil {
+			fmt.Fprintln(o.stderr, "warning:", err)
+		}
+	}
+	return results, nil
+}
+
+func (s *eventStream) emit(o *opened, q *store.Queue, results []*request.Request) error {
+	q.Expire(o.now)
+	rows, err := updates(q, results, s.after)
+	if err != nil {
 		return err
 	}
+	if s.settings != nil && !s.subscribed {
+		if err := o.subscribe(results); err != nil {
+			return err
+		}
+		s.subscribed = true
+	}
+	restoration := map[int]string{}
+	for _, row := range rows {
+		if row.Stage == "restoration" && row.Reason == "reported" && row.Restoration != "" {
+			restoration[row.RequestID] = row.Cursor
+		}
+	}
+	for _, row := range rows {
+		if s.thread != "" {
+			r, err := q.Get(row.RequestID)
+			if err != nil {
+				return err
+			}
+			if err := o.notify(s.settings, s.thread, row, r, restoration[row.RequestID]); err != nil {
+				return err
+			}
+		}
+		if err := json.NewEncoder(o.stdout).Encode(row); err != nil {
+			return err
+		}
+		s.after = row.Cursor
+	}
+
+	return nil
+}
+
+func requestIDs(flags *flag.FlagSet, args []string) ([]int, error) {
+	pos, err := arguments(flags, args)
+	if err != nil {
+		return nil, err
+	}
+	if len(pos) == 0 {
+		return nil, usageError("missing request id")
+	}
+	var ids []int
+	seen := map[int]bool{}
+	for _, s := range pos {
+		id, err := toID(s)
+		if err != nil {
+			return nil, err
+		}
+		if !seen[id] {
+			ids = append(ids, id)
+			seen[id] = true
+		}
+	}
+	return ids, nil
+}
+
+func (e env) outcome(r *request.Request) error {
 	if n := len(r.ResultFiles); n > 0 {
 		fmt.Fprintf(e.stderr, "Get its %d files with: devq fetch %d\n", n, r.ID)
 	}

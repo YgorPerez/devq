@@ -17,6 +17,7 @@ import (
 func pause(e env, args []string) error {
 	flags := newFlags()
 	progressFile := flags.String("progress", "", "")
+	human := flags.Bool("human", false, "")
 	unstarted := flags.Bool("unstarted", false, "")
 	left := flags.Int("left", 0, "")
 	var paths []string
@@ -57,9 +58,12 @@ func pause(e env, args []string) error {
 		if err != nil {
 			return err
 		}
-		mates := order.Mates(q.Requests, r)
+		mates, err := q.unstartedMates(r)
+		if err != nil {
+			return err
+		}
 		if !*unstarted {
-			if _, off := q.ownersDevice(r); r.Unbroken && !off {
+			if _, off := q.ownersDevice(r); r.Unbroken && !off && !*human {
 				return fmt.Errorf("request %d asked for an unbroken run and cannot be paused: finish it, or return it with the reason", id)
 			}
 			minutes := *left
@@ -68,7 +72,8 @@ func pause(e env, args []string) error {
 			}
 			r.Pause(progress, minutes)
 			r.ResultFiles = append(r.ResultFiles, sending...)
-			mates = slices.DeleteFunc(mates, func(m *request.Request) bool { return m == r })
+		} else {
+			mates = append(mates, r)
 		}
 		order.PutBack(q.Requests, mates)
 		state = r.State
@@ -84,7 +89,20 @@ func pause(e env, args []string) error {
 	return err
 }
 
-// renew says that the keeper is alive. The lease covers the whole batch.
+// The keeper names the current request. A stale ID must never put back
+// another request whose keeper has already reported work in this block.
+func (q *queue) unstartedMates(r *request.Request) ([]*request.Request, error) {
+	mates := slices.DeleteFunc(order.Mates(q.Requests, r), func(m *request.Request) bool { return m == r })
+	for _, m := range mates {
+		last := q.latest(m)
+		if !last.At.Before(m.Run.StartedAt) && last.Stage != "claim" {
+			return nil, fmt.Errorf("request %d is in %s: finish or pause it first", m.ID, last.Stage)
+		}
+	}
+	return mates, nil
+}
+
+// renew says that the keeper is alive. The lease covers the retained batch.
 func renew(e env, args []string) error {
 	flags := newFlags()
 	minutes := flags.Int("minutes", 15, "")
@@ -108,18 +126,30 @@ func renew(e env, args []string) error {
 		if err != nil {
 			return err
 		}
-		until := q.now.Add(time.Duration(*minutes) * time.Minute)
-		for _, m := range order.Mates(q.Requests, r) {
-			if m.Run.LeaseUntil.Before(until) {
-				m.Run.LeaseUntil = until
-			}
-		}
 		// The lease counts more than when to pause.
 		away, err := o.place(r.KeeperDevice())
 		if unknown = err; errors.As(err, new(exitError)) {
 			unknown = nil // a standby that no longer serves ends its run
 		}
 		current, renewed = q.blockOf(r, q.away(away)), r
+		until := q.now.Add(time.Duration(*minutes) * time.Minute)
+		mates, err := q.unstartedMates(r)
+		if err != nil {
+			return err
+		}
+		if current.releaseMates {
+			for _, m := range mates {
+				current.Released = append(current.Released, m.ID)
+			}
+			order.PutBack(q.Requests, mates)
+			mates = nil
+		}
+		for _, m := range append(mates, r) {
+			if m.Run.LeaseUntil.Before(until) {
+				m.Run.LeaseUntil = until
+			}
+		}
+		current.LeaseUntil = r.Run.LeaseUntil
 		return nil
 	})
 	if err != nil {

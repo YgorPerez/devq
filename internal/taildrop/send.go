@@ -22,9 +22,9 @@ import (
 )
 
 // Offline says that the other machine cannot be reached now.
-type Offline struct{ Machine string }
+type Offline struct{ reason string }
 
-func (o Offline) Error() string { return o.Machine + " is offline" }
+func (o Offline) Error() string { return o.reason }
 
 const sendLimit = 2 * time.Hour // for one file, over a slow line
 
@@ -94,7 +94,7 @@ func Find(name string) (Machine, error) {
 	if err != nil {
 		return Machine{}, err
 	}
-	known := false
+	known, missingAddress := false, false
 	var online []node
 	for _, n := range status.Peer {
 		// Taildrop only works between the devices of one user. A name alone
@@ -103,17 +103,24 @@ func Find(name string) (Machine, error) {
 			continue
 		}
 		known = true
-		if n.Online && len(n.TailscaleIPs) > 0 {
+		if !n.Online {
+			continue
+		}
+		if len(n.TailscaleIPs) == 0 {
+			missingAddress = true
+		} else {
 			online = append(online, n)
 		}
 	}
 	switch {
 	case !known:
-		return Machine{}, fmt.Errorf("the owner has no machine %q on the tailnet", name)
+		return Machine{}, errors.New("no matching untagged machine of the owner on the tailnet")
+	case len(online) == 0 && missingAddress:
+		return Machine{}, Offline{"tailscale status reports no address for the online destination, check its Tailscale connection"}
 	case len(online) == 0:
-		return Machine{}, Offline{name}
+		return Machine{}, Offline{"tailscale status --json reports the destination offline (Online=false). A ping can still succeed. Check Tailscale on both machines and retry when Online=true"}
 	case len(online) > 1:
-		return Machine{}, fmt.Errorf("%d machines on the tailnet are called %q", len(online), name)
+		return Machine{}, fmt.Errorf("%d online machines match the destination on the tailnet", len(online))
 	}
 	address := online[0].TailscaleIPs[0]
 	if strings.Contains(address, ":") {

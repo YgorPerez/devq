@@ -1,6 +1,7 @@
 package command
 
 import (
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"maps"
@@ -22,9 +23,10 @@ const wakeMessage = "The test device %s has work and you are its keeper. Follow 
 
 // looked is what the last look at a device found.
 type looked struct {
-	at    time.Time
-	inUse string // why a person uses it, or who holds its lock
-	err   error
+	released time.Time
+	at       time.Time
+	inUse    string // why a person uses it, or who holds its lock
+	err      error
 }
 
 // wakeKeepers wakes the keeper of each device that has work and nobody at work.
@@ -47,10 +49,40 @@ func (w *watcher) wakeKeepers(o *opened, q *store.Queue) {
 	}
 }
 
+func (w *watcher) retryLater(name string) bool {
+	i := w.state.Recovery[name]
+	now := w.now()
+	return !now.Before(i.Checked) && now.Before(i.Retry)
+}
+
+func (w *watcher) failed(name string, err error) {
+	i := w.state.Recovery[name]
+	if i.ID == "" {
+		i.ID = w.inherited[name].ID
+		if i.ID == "" {
+			i.ID = rand.Text()
+		}
+	}
+	delay := min(callAgain, max(time.Minute, 2*i.Retry.Sub(i.Checked)))
+	i.Checked = w.now()
+	i.Retry = i.Checked.Add(delay)
+	i.Failure = "service"
+	var offline *session.Offline
+	if errors.As(err, &offline) {
+		i.Failure = offline.Failure
+		if i.Failure == "" {
+			i.Failure = "route"
+		}
+	}
+	w.state.Recovery[name] = i
+	w.state.Away[name] = fmt.Sprintf("%s failure, last check %s, next retry %s", i.Failure, i.Checked.Format(time.RFC3339), i.Retry.Format(time.RFC3339))
+}
+
 // lookForAway looks again at the devices out of reach that a request needs.
 func (w *watcher) lookForAway(q *store.Queue, off map[string]store.Off) {
 	for name := range w.state.Away {
 		if _, is := off[name]; is { // the Owner has it, and it is looked at again afterwards
+			delete(w.state.Recovery, name)
 			delete(w.state.Away, name)
 			w.solved(outOfReach.of(name))
 			continue
@@ -66,11 +98,21 @@ func (w *watcher) lookForAway(q *store.Queue, off map[string]store.Off) {
 			continue // a look would spoil the run
 		}
 		if needed {
-			if l := w.look(name); l.err != nil {
+			if w.retryLater(name) {
+				continue
+			}
+			if w.gone {
+				if l := w.lock(name); l.err != nil || l.inUse != "" {
+					continue
+				}
+			}
+			if l := w.look(name, q.Released(name)); l.err != nil {
+				w.failed(name, l.err)
 				continue
 			}
 			w.log.printf("%s can be reached again.", name)
 		}
+		delete(w.state.Recovery, name)
 		delete(w.state.Away, name)
 		w.solved(outOfReach.of(name))
 	}
@@ -106,7 +148,15 @@ func (w *watcher) keeper(o *opened, q *store.Queue, name string) {
 		}
 		return false
 	})
-	batch, err := order.Next(candidates, name, (&queue{q, o.now}).away(w.state.Away))
+	eligible, blocked, err := eligibleFor(candidates, name, o.now)
+	if err != nil {
+		w.log.printf("cannot check prerequisites on %s: %v", name, err)
+		return
+	}
+	for _, reason := range blocked {
+		w.log.printf("Skipping a claim on %s: %v", name, reason)
+	}
+	batch, err := order.Next(eligible, name, (&queue{q, o.now}).away(w.state.Away))
 	if err != nil { // nothing to do now, so a keeper that did nothing was right
 		if k != nil && k.Times < 2 {
 			delete(w.state.Keepers, name)
@@ -140,21 +190,20 @@ func (w *watcher) keeper(o *opened, q *store.Queue, name string) {
 	}
 	for _, d := range batch.Devices() {
 		if w.gone { // its keeper may go on without the queue
-			if l := w.lock(d); l.inUse != "" {
+			if l := w.lock(d); l.err != nil {
+				w.log.printf("cannot check the lease of %s: %v", d, l.err)
+				return
+			} else if l.inUse != "" {
 				w.log.printf("Request %d waits, because %s is silent but still holds %s: %s", chosen.ID, w.settings.StandbyFor, d, l.inUse)
 				return
 			}
 		}
-		l := w.look(d)
+		l := w.look(d, q.Released(d))
 		switch {
-		case errors.As(l.err, new(*session.Offline)):
-			w.state.Away[d] = l.err.Error()
-			w.log.printf("%v", l.err)
-			return
 		case l.err != nil: // another devq uses it, or adb does not work here
 			w.log.printf("cannot look at %s: %v", d, l.err)
 			if !errors.As(l.err, new(*session.Busy)) {
-				w.trouble(blindLook.of(d), awayLimit, "The watcher cannot look at %s, so its keeper is not woken. It said: %v", d, l.err)
+				w.failed(d, l.err)
 			}
 			return
 		case l.inUse != "":
@@ -201,24 +250,34 @@ func (w *watcher) held(r *request.Request) (bool, error) {
 // lock asks a device who holds it.
 func (w *watcher) lock(name string) looked {
 	now := w.now()
-	if l, is := w.locks[name]; is && (l.err != nil || l.inUse != "") && now.Sub(l.at).Abs() < callAgain {
-		return l
+	if w.retryLater(name) {
+		return looked{err: errors.New(w.state.Away[name])}
+	}
+	if l, ok := w.locks[name]; ok && l.err == nil {
+		delay := passEvery
+		if l.inUse != "" {
+			delay = callAgain
+		}
+		if now.Sub(l.at).Abs() < delay {
+			return l
+		}
 	}
 	l := looked{at: now}
 	l.inUse, l.err = session.Held(name, "a look from "+w.here)
+	if l.err != nil {
+		w.failed(name, l.err)
+	}
 	w.locks[name] = l
 	return l
 }
 
 // look says whether a device can be reached and is free. A free one is looked at
 // in every pass, the others less often.
-func (w *watcher) look(name string) looked {
+func (w *watcher) look(name string, released time.Time) looked {
 	now := w.now()
-	if l, is := w.looks[name]; is {
+	if l, is := w.looks[name]; is && l.released.Equal(released) {
 		again := passEvery
-		if l.err != nil {
-			again = callAgain
-		} else if l.inUse != "" {
+		if l.err == nil && l.inUse != "" {
 			again = lookAgain
 		}
 		if now.Sub(l.at).Abs() < again {
@@ -226,9 +285,13 @@ func (w *watcher) look(name string) looked {
 		}
 	}
 	l := looked{at: now}
+	l.released = released
 	var v session.Verdict
-	if v, l.err = session.Look(name); v.InUse {
+	if v, l.err = session.Look(name, released); v.InUse {
 		l.inUse = strings.Join(v.Why, "; ")
+	}
+	if l.err == nil {
+		l.err = v.Verify()
 	}
 	w.looks[name] = l
 	return l

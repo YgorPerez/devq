@@ -7,11 +7,44 @@ import (
 	"strings"
 
 	"github.com/YgorPerez/devq/internal/assets"
+	"github.com/YgorPerez/devq/internal/clock"
+	"github.com/YgorPerez/devq/internal/preflight"
 	"github.com/YgorPerez/devq/internal/request"
 )
 
 func submit(e env, args []string) error {
+	return inspectSubmission(e, args, "submit")
+}
+
+func validate(e env, args []string) error {
+	return inspectSubmission(e, args, "validate")
+}
+
+func planRequest(e env, args []string) error { return inspectSubmission(e, args, "plan") }
+
+func capabilities(e env, args []string) error {
 	flags := newFlags()
+	flags.Bool("json", true, "")
+	if _, err := parse(flags, args); err != nil {
+		return err
+	}
+	inv, err := preflight.Load()
+	if err != nil {
+		return err
+	}
+	now, err := clock.Now()
+	if err != nil {
+		return err
+	}
+	return e.printJSON(inv.Evaluate(request.Spec{}, now))
+}
+
+func inspectSubmission(e env, args []string, mode string) error {
+	enqueue := mode == "submit"
+	flags := newFlags()
+	if !enqueue {
+		flags.Bool("json", true, "")
+	}
 	var paths []string
 	flags.Func("file", "", func(path string) error { paths = append(paths, path); return nil })
 	pos, err := parse(flags, args, "the request file, or - for stdin")
@@ -30,6 +63,61 @@ func submit(e env, args []string) error {
 	if err != nil {
 		return exitError{exitUsage, err.Error()}
 	}
+	var problems request.Problems
+	if words := strings.Fields(spec.Script); len(words) > 0 {
+		name := strings.TrimPrefix(words[0], "./")
+		if !slices.ContainsFunc(builds, func(b assets.Build) bool { return slices.Contains(b.Scripts, name) }) {
+			problems = append(problems, fmt.Sprintf("script: %q is missing: attach it with --file, by itself or in a .zip, and begin with its name", words[0]))
+		}
+	}
+	if (!enqueue || spec.Requirements != nil) && spec.Build.APK != "" {
+		if len(apks) == 0 {
+			problems = append(problems, "build.apk_sha256: attach the APK with --file for offline validation")
+		}
+		if spec.Requirements == nil {
+			spec.Requirements = &request.Requirements{}
+		}
+		for _, b := range builds {
+			if b.APK() && b.SHA256 == spec.Build.APK {
+				if err := b.Verify(spec.Requirements); err != nil {
+					return usageError("%v", err)
+				}
+			}
+		}
+	}
+
+	if len(problems) > 0 {
+		return exitError{exitUsage, problems.Error()}
+	}
+	var plan preflight.Plan
+	if !enqueue || spec.Requirements != nil {
+		inv, err := preflight.Load()
+		if err != nil {
+			return err
+		}
+		now, err := clock.Now()
+		if err != nil {
+			return err
+		}
+		plan = inv.Evaluate(spec, now)
+		if mode == "plan" {
+			return e.printJSON(plan)
+		}
+		if err := plan.Require(spec.Pool() != nil, enqueue && inv.Enabled); err != nil {
+			return usageError("%v", err)
+		}
+		if enqueue && !inv.Enabled {
+			return usageError("requirements need upgraded keepers: enable preflight only after rollout")
+		}
+	}
+	if !enqueue {
+		return e.printJSON(struct {
+			Build        request.Build         `json:"build"`
+			Requirements *request.Requirements `json:"requirements,omitempty"`
+			Targets      preflight.Plan        `json:"targets"`
+		}{spec.Build, spec.Requirements, plan})
+	}
+
 	from, err := thisMachine()
 	if err != nil {
 		return err
@@ -45,12 +133,6 @@ func submit(e env, args []string) error {
 		if spec.Follows != 0 {
 			if _, err := q.Get(spec.Follows); err != nil {
 				problems = append(problems, "follows: "+err.Error())
-			}
-		}
-		if words := strings.Fields(spec.Script); len(words) > 0 {
-			name := strings.TrimPrefix(words[0], "./")
-			if !slices.ContainsFunc(builds, func(b assets.Build) bool { return slices.Contains(b.Scripts, name) }) {
-				problems = append(problems, fmt.Sprintf("script: %q is missing: attach it with --file, by itself or in a .zip, and begin with its name", words[0]))
 			}
 		}
 		all := slices.Clone(attached)

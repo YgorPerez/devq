@@ -60,6 +60,9 @@ func buildAndRun(m *testing.M) (int, error) {
 	}
 	const module = "github.com/YgorPerez/devq/"
 	programs := map[string]string{ // by the name they get here
+		"probe":     module + "internal/devqtest/fakeprobe",
+		"aapt":      module + "internal/devqtest/fakeaapt",
+		"apksigner": module + "internal/devqtest/fakeapksigner",
 		"devq":      module + "cmd/devq",
 		"gh":        module + "internal/devqtest/fakegh",
 		"node":      module + "internal/devqtest/fakenode",
@@ -94,6 +97,8 @@ func exe(name string) string {
 	}
 	return name
 }
+
+func Probe() string { return filepath.Join(binDir, exe("probe")) }
 
 // World is one queue remote and the machines that share it.
 type World struct {
@@ -272,6 +277,11 @@ func (m *Machine) calls(program string) []string {
 	}
 	if err != nil {
 		m.w.T.Fatal(err)
+	}
+	// A watcher can be polled between the fake creating the log and writing
+	// its first record. An empty file has no calls yet.
+	if len(data) == 0 {
+		return nil
 	}
 	return strings.Split(strings.TrimSpace(string(data)), "\n")
 }

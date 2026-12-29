@@ -21,7 +21,48 @@ import (
 )
 
 // Offline says that a device cannot be reached.
-type Offline struct{ msg string }
+type Offline struct {
+	msg     string
+	Failure string
+}
+
+// verifiedLink checks the hardware before writing a visit marker or taking a lock.
+func verifiedLink(d device.Device, log io.Writer) (*link, error) {
+	l, err := connect(d, log)
+	if err != nil {
+		return nil, err
+	}
+	out, err := l.probeShell(": devq-identity\necho serial=$(getprop ro.serialno); echo model=$(getprop ro.product.model)")
+	if err == nil {
+		err = verify(d, identity(strings.Split(out, "\n")))
+	}
+	if err != nil {
+		l.stop()
+		return nil, err
+	}
+	return l, nil
+}
+
+func verify(d device.Device, got device.Identity) error {
+	if d.Serial != "" && !strings.EqualFold(d.Serial, got.Serial) || d.Model != "" && d.Model != got.Model || d.Model == "" && d.Serial == "" {
+		return &Offline{d.Name + ": identity does not match the configured hardware", "identity"}
+	}
+	return nil
+}
+
+func unreachable(name, why string) *Offline {
+	category := "route"
+	detail := strings.ToLower(why)
+	switch {
+	case strings.Contains(detail, "unauthorized"), strings.Contains(detail, "authenticate"), strings.Contains(detail, "no permissions"):
+		category = "authorization"
+	case strings.Contains(detail, "offline"), strings.Contains(detail, "version mismatch"), strings.Contains(detail, "doesn't match this client"):
+		category = "stale_client"
+	case strings.Contains(detail, "daemon"), strings.Contains(detail, "server"), strings.Contains(detail, "no answer"):
+		category = "service"
+	}
+	return &Offline{fmt.Sprintf("%s cannot be reached: %s failure", name, category), category}
+}
 
 func (e *Offline) Error() string { return e.msg }
 
@@ -47,7 +88,7 @@ type link struct {
 // the one it announces, or over USB. What the server says goes to log.
 func connect(d device.Device, log io.Writer) (*link, error) {
 	if d.Address == "" {
-		return nil, &Offline{fmt.Sprintf("%s needs an IP in devices.json", d.Name)}
+		return nil, &Offline{msg: fmt.Sprintf("%s needs an IP in devices.json", d.Name)}
 	}
 	found := guard.Found()
 	if len(found) == 0 {
@@ -76,7 +117,7 @@ func connect(d device.Device, log io.Writer) (*link, error) {
 	}
 	if d.Serial == "" {
 		l.stop()
-		return nil, &Offline{fmt.Sprintf("%s cannot be reached: %s", d.Name, said)}
+		return nil, unreachable(d.Name, said)
 	}
 	for start := time.Now(); time.Since(start) < patience; time.Sleep(500 * time.Millisecond) {
 		out, err := l.adb(10*time.Second, "mdns", "services")
@@ -84,9 +125,16 @@ func connect(d device.Device, log io.Writer) (*link, error) {
 			break // no mDNS here; there is still USB
 		}
 		if address := announced(out, d); address != "" {
-			if l.dial(address) == "" {
-				l.Serial = address
+			// A failed get-state can leave a transport reconnecting in the
+			// background. Replace only our own child before trying another route.
+			l.stop()
+			if err := l.start(); err != nil {
+				return nil, err
+			}
+			if why := l.dial(address); why == "" {
 				return l, nil
+			} else {
+				said += " " + why
 			}
 			break
 		}
@@ -98,7 +146,7 @@ func connect(d device.Device, log io.Writer) (*link, error) {
 	}
 	if state := l.state(patience); state != "" {
 		l.stop()
-		return nil, &Offline{fmt.Sprintf("%s cannot be reached: %s; it announces no other address; over USB: %s", d.Name, said, state)}
+		return nil, unreachable(d.Name, said+" "+state)
 	}
 	return l, nil
 }
@@ -171,12 +219,16 @@ func elsewhere(name string) bool {
 
 func (l *link) command(ctx context.Context, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, l.real, args...)
-	cmd.Env = append(slices.DeleteFunc(os.Environ(), func(v string) bool {
+	cmd.Env = l.environment()
+	cmd.WaitDelay = time.Second
+	return cmd
+}
+
+func (l *link) environment() []string {
+	return append(slices.DeleteFunc(os.Environ(), func(v string) bool {
 		name, _, _ := strings.Cut(v, "=")
 		return elsewhere(strings.ToUpper(name))
 	}), l.environ()...)
-	cmd.WaitDelay = time.Second
-	return cmd
 }
 
 func (l *link) port() string { return "127.0.0.1:" + strconv.Itoa(l.Port) }
@@ -288,7 +340,10 @@ func (l *link) dial(address string) string {
 	if err != nil {
 		return fmt.Sprintf("%s: %v %s", address, err, out)
 	}
-	if !strings.Contains(out, "connected to") {
+	if out == "" {
+		return "no answer from adb server"
+	}
+	if !strings.HasPrefix(out, "connected to ") && !strings.HasPrefix(out, "already connected to ") {
 		return out
 	}
 	was := l.Serial
@@ -308,9 +363,22 @@ func (l *link) state(limit time.Duration) string {
 			return ""
 		}
 		if time.Since(start) > limit {
+			if out == "" {
+				return fmt.Sprintf("no answer from adb server: %v", err)
+			}
 			return strings.TrimSpace(strings.TrimPrefix(out, "error: "))
 		}
 	}
+}
+
+// Probe failures reach watcher logs and alerts. Even a partial reply may
+// contain the hardware serial, so expose only the failure category.
+func (l *link) probeShell(script string) (string, error) {
+	out, err := l.shell(script)
+	if err != nil {
+		return "", unreachable(l.device.Name, err.Error())
+	}
+	return out, nil
 }
 
 // shell runs a script on the device.

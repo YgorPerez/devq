@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/YgorPerez/devq/internal/order"
+	"github.com/YgorPerez/devq/internal/preflight"
 	"github.com/YgorPerez/devq/internal/request"
 	"github.com/YgorPerez/devq/internal/store"
 )
@@ -39,10 +40,13 @@ func holderFlags(flags *flag.FlagSet) func(device string) (request.Holder, error
 
 // block is what a keeper has to know about the batch it runs.
 type block struct {
-	LeaseUntil time.Time          `json:"lease_until"`
-	PauseAt    *time.Time         `json:"pause_at,omitempty"` // set while others wait, or the Owner uses a device
-	PauseWhy   string             `json:"pause_why,omitempty"`
-	Requests   []*request.Request `json:"requests,omitempty"` // in the order to run them
+	releaseMates bool
+	LeaseUntil   time.Time          `json:"lease_until"`
+	PauseAt      *time.Time         `json:"pause_at,omitempty"` // set while others wait, or the Owner uses a device
+	PauseWhy     string             `json:"pause_why,omitempty"`
+	PauseDue     bool               `json:"pause_due,omitempty"`
+	Released     []int              `json:"released,omitempty"`
+	Requests     []*request.Request `json:"requests,omitempty"` // in the order to run them
 }
 
 // blockOf describes the block of a running request.
@@ -50,15 +54,28 @@ func (q *queue) blockOf(r *request.Request, away map[string]string) block {
 	b := block{LeaseUntil: r.Run.LeaseUntil}
 	if why, is := q.ownersDevice(r); is {
 		b.PauseAt, b.PauseWhy = &q.now, why
-	} else if at, limited := order.PauseAt(order.Within(q.Requests, away), r); limited {
-		b.PauseAt, b.PauseWhy = &at, "others wait"
+		b.releaseMates = true
+	} else if at, limited := order.ReassessAt(order.Within(q.Requests, away), r); limited {
+		b.releaseMates = !q.now.Before(at)
+		if !r.Unbroken {
+			b.PauseAt, b.PauseWhy = &at, "others wait"
+		}
 	}
+	b.PauseDue = b.PauseAt != nil && !q.now.Before(*b.PauseAt)
 	return b
 }
 
 func next(e env, args []string) error {
 	flags := newFlags()
 	name := flags.String("device", "", "")
+	var checkpoint string
+	flags.Func("retry", "", func(value string) error {
+		if value == "" {
+			return errors.New("missing checkpoint cursor")
+		}
+		checkpoint = value
+		return nil
+	})
 	holder := holderFlags(flags)
 	if _, err := parse(flags, args); err != nil {
 		return err
@@ -84,14 +101,23 @@ func next(e env, args []string) error {
 			return err
 		}
 		away = q.away(away)
-		batch, err := order.Next(q.Requests, *name, away)
+		eligible, blocked, err := eligibleFor(q.Requests, *name, q.now)
+		if err != nil {
+			return err
+		}
+		batch, err := order.Next(eligible, *name, away)
 		if err != nil {
 			for _, r := range q.Requests {
 				if why := order.Missing(r, away); why != "" && r.Open() && slices.Contains(r.Devices(), *name) {
 					err = fmt.Errorf("%w; request %d %s", err, r.ID, why)
 				}
 			}
-			return exitError{exitNothing, err.Error()}
+			return exitError{exitNothing, errors.Join(append(blocked, err)...).Error()}
+		}
+		if checkpoint != "" {
+			if err := q.checkRetry(batch.Requests[0], checkpoint); err != nil {
+				return err
+			}
 		}
 		if err := batch.Claim(by, q.now); err != nil {
 			return err
@@ -104,6 +130,31 @@ func next(e env, args []string) error {
 		return err
 	}
 	return e.printJSON(claimed)
+}
+
+// Check inside the claim transaction so a competing claim invalidates the cursor.
+func (q *queue) checkRetry(r *request.Request, cursor string) error {
+	rows, err := updates(q.Queue, []*request.Request{r}, "")
+	if err != nil {
+		return err
+	}
+	if r.State != request.Paused || r.Interrupted || r.Run == nil || len(rows) == 0 ||
+		rows[len(rows)-1].Stage != "pause" || rows[len(rows)-1].Cursor != cursor {
+		return fmt.Errorf("request %d has no matching safe pause checkpoint", r.ID)
+	}
+	var progress struct {
+		Next      string   `json:"next"`
+		Completed []string `json:"completed"`
+	}
+	if err := json.Unmarshal(r.Progress, &progress); err != nil || strings.TrimSpace(progress.Next) == "" || progress.Completed == nil {
+		return fmt.Errorf("checkpoint for request %d must identify completed steps and the next safe step", r.ID)
+	}
+	for _, step := range progress.Completed {
+		if strings.EqualFold(strings.TrimSpace(step), strings.TrimSpace(progress.Next)) {
+			return fmt.Errorf("request %d already completed its next step", r.ID)
+		}
+	}
+	return nil
 }
 
 func finish(e env, args []string) error {
@@ -153,6 +204,7 @@ func finish(e env, args []string) error {
 		return refusedResult(id, err, paths, result)
 	}
 	var r *request.Request
+	var released []int
 	err = o.change("Finish request "+strconv.Itoa(id), func(q *queue) (err error) {
 		if r, err = q.Get(id); err != nil {
 			return err
@@ -174,6 +226,17 @@ func finish(e env, args []string) error {
 		}
 		r.ResultFiles = append(r.ResultFiles, sending...)
 		r.Deliver(q.now)
+		released = nil
+		mates, err := q.unstartedMates(r)
+		if err != nil {
+			return err
+		}
+		if len(mates) > 0 && q.blockOf(r, q.away(o.awayNow(make(map[string]store.Incident)))).releaseMates {
+			for _, mate := range mates {
+				released = append(released, mate.ID)
+			}
+			order.PutBack(q.Requests, mates)
+		}
 		return nil
 	})
 	if err != nil {
@@ -181,6 +244,9 @@ func finish(e env, args []string) error {
 	}
 	if _, err := fmt.Fprintf(e.stdout, "Request %d is %s.\n", id, outcome); err != nil {
 		return err
+	}
+	if len(released) > 0 {
+		fmt.Fprintf(e.stdout, "Batch ended. Released unstarted requests %v.\n", released)
 	}
 	if r.Releasing != nil {
 		fmt.Fprintln(e.stdout, "Its release follows on the machine that makes them, and the Owner hears of it.")
@@ -251,4 +317,38 @@ func (e env) readObject(what, name string) (json.RawMessage, error) {
 		return nil, usageError("the %s is not a JSON object but null", what)
 	}
 	return data, nil
+}
+
+// eligibleFor uses the same snapshot policy for a wake and for each atomic
+// claim attempt. A pool is evaluated on this keeper's physical target.
+func eligibleFor(requests []*request.Request, name string, now time.Time) ([]*request.Request, []error, error) {
+	eligible := make([]*request.Request, 0, len(requests))
+	var blocked []error
+	var inv *preflight.Inventory
+	for _, r := range requests {
+		if r.Open() && r.Requirements != nil && slices.Contains(r.Devices(), name) {
+			if inv == nil {
+				current, err := preflight.Load()
+				if err != nil {
+					return nil, nil, err
+				}
+				inv = &current
+			}
+			spec := r.Spec
+			if spec.Pool() != nil {
+				spec.Device = name
+			}
+			if !inv.Enabled || inv.Probe == "" {
+				blocked = append(blocked, fmt.Errorf("request %d needs an enabled keeper probe", r.ID))
+				continue
+			}
+			if err := inv.Evaluate(spec, now).Require(false, true); err != nil {
+				blocked = append(blocked, fmt.Errorf("request %d: %w", r.ID, err))
+				continue
+			}
+		}
+		eligible = append(eligible, r)
+	}
+
+	return eligible, blocked, nil
 }

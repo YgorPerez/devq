@@ -29,7 +29,7 @@ type Release struct {
 	StartedAt *time.Time   `json:"started_at,omitempty"`
 	EndedAt   *time.Time   `json:"ended_at,omitempty"`
 	Reason    string       `json:"reason,omitempty"` // why it ended as it did, and what is published
-	Told      bool         `json:"told,omitempty"`   // the Owner knows
+	Told      bool         `json:"told,omitempty"`   // notification sent or routed to the subscribed waiter
 }
 
 // Ended says that nothing more happens to the release.

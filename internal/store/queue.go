@@ -1,6 +1,8 @@
 package store
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"path"
@@ -16,6 +18,8 @@ const requestDir = "requests/"
 
 // Queue is every request at one moment.
 type Queue struct {
+	Grants   map[string]Grant
+	Events   []Event
 	Requests []*request.Request // by id, which is the order of arrival
 	broken   map[int]error      // requests this devq cannot read
 	off      map[string]Off     // by device; OffAt leaves out what is over
@@ -40,10 +44,26 @@ func (s *Store) Change(message string, now time.Time, change func(*Queue) error)
 			return nil, err
 		}
 		before := maps.Clone(q.off)
+		grants := maps.Clone(q.Grants)
 		if err := change(q); err != nil {
 			return nil, err
 		}
 		changed := Files{}
+		if !maps.Equal(grants, q.Grants) {
+			if changed["grants.json"], err = request.Encode(q.Grants); err != nil {
+				return nil, err
+			}
+		}
+		q.Expire(now)
+		if len(q.Events) > 0 || files[eventFile] != nil {
+			data, err := json.Marshal(q.Events)
+			if err != nil {
+				return nil, err
+			}
+			if !bytes.Equal(data, files[eventFile]) {
+				changed[eventFile] = data
+			}
+		}
 		if off := q.OffAt(now); !maps.Equal(off, before) {
 			if changed[offFile], err = request.Encode(off); err != nil {
 				return nil, err
@@ -70,6 +90,20 @@ func parse(files Files) (*Queue, error) {
 		return nil, err
 	}
 	q := &Queue{broken: map[int]error{}, off: off}
+	q.Grants = map[string]Grant{}
+	if data, ok := files["grants.json"]; ok {
+		if err := json.Unmarshal(data, &q.Grants); err != nil {
+			return nil, fmt.Errorf("grants.json: %w", err)
+		}
+		if q.Grants == nil {
+			return nil, fmt.Errorf("grants.json must be an object")
+		}
+	}
+	if data := files[eventFile]; data != nil {
+		if err := json.Unmarshal(data, &q.Events); err != nil {
+			return nil, fmt.Errorf("read %s: %w", eventFile, err)
+		}
+	}
 	for name, data := range files {
 		if !strings.HasPrefix(name, requestDir) {
 			continue

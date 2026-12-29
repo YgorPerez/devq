@@ -363,8 +363,8 @@ func (r *releaser) record(o *opened, one *request.Request, end ending) error {
 	return nil
 }
 
-// tell sends the Owner the end of a release. A process that dies between the
-// message and the note repeats it, which is better than silence.
+// A subscribed waiter routes the outcome to the requester first. Keep the
+// original Owner message for releases with no subscriber.
 func (r *releaser) tell(o *opened, one *request.Request) error {
 	end := one.Releasing
 	what := "The release"
@@ -383,11 +383,17 @@ func (r *releaser) tell(o *opened, one *request.Request) error {
 	default:
 		text = fmt.Sprintf("%s was not released completely for request %d: %s It is not tried again. The log is %s.", what, one.ID, end.Reason, r.file(one, "log"))
 	}
-	err := r.settings.server().Send(r.settings.Owner, fmt.Sprintf("For the Owner from the device queue on %s. %s", r.here, text))
-	if err != nil && !errors.As(err, new(t3.Unsure)) {
-		return fmt.Errorf("the message to the Owner about the release for request %d: %w", one.ID, err)
+	files, err := o.store.Read()
+	if err != nil {
+		return err
 	}
-	return o.change(fmt.Sprintf("The Owner knows of the release for request %d", one.ID), func(q *queue) error {
+	if files[subscription(one)] == nil {
+		err = r.settings.server().Send(r.settings.Owner, fmt.Sprintf("For the Owner from the device queue on %s. %s", r.here, text))
+		if err != nil && !errors.As(err, new(t3.Unsure)) {
+			return fmt.Errorf("the message to the Owner about the release for request %d: %w", one.ID, err)
+		}
+	}
+	return o.change(fmt.Sprintf("Release notification routed for request %d", one.ID), func(q *queue) error {
 		now, err := q.Get(one.ID)
 		if err == nil {
 			now.Releasing.Told = true

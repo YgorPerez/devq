@@ -120,7 +120,7 @@ func (h *holder) open(order []string) (net.Listener, error) {
 		if err != nil {
 			return nil, err
 		}
-		l, err := connect(d, log)
+		l, err := verifiedLink(d, log)
 		if err != nil {
 			return nil, err
 		}
@@ -132,11 +132,24 @@ func (h *holder) open(order []string) (net.Listener, error) {
 		}
 	}
 	for _, x := range h.links {
+		if err := x.lock.order("monitor", 10*time.Second); err != nil {
+			return nil, fmt.Errorf("cannot monitor physical input on %s: %w", x.device.Name, err)
+		}
+	}
+	// Monitor every locked device while the read-only probes run. A press
+	// revokes a prior release even before the session is published.
+	if err := h.recheck(); err != nil {
+		return nil, err
+	}
+	if err := h.humanInput(); err != nil {
+		return nil, err
+	}
+	for _, x := range h.links {
 		s, err := x.look()
 		if err != nil {
 			return nil, err
 		}
-		if v := x.judge(s, h.state.Apps); v.InUse {
+		if v := x.judge(s, h.state.Apps, h.state.Released[x.device.Name], h.now()); v.InUse {
 			return nil, &InUse{v}
 		}
 		x.home, x.before = s.home, s.ps
@@ -265,6 +278,8 @@ func (h *holder) run(listener net.Listener) {
 	for _, x := range h.links {
 		go func() {
 			select {
+			case <-x.lock.human:
+				h.end("human input on "+x.device.Name, false)
 			case <-x.lock.ended:
 				h.end(fmt.Sprintf("the connection to %s dropped", x.device.Name), true)
 			case <-h.done:
@@ -304,8 +319,24 @@ func (h *holder) serve(c net.Conn) {
 	json.NewEncoder(c).Encode(h.follow(o)) // the caller may be gone, what it asked is done
 }
 
+func (h *holder) humanInput() error {
+	for _, x := range h.links {
+		select {
+		case <-x.lock.human:
+			return &InUse{Verdict{Device: x.device.Name, InUse: true, Why: []string{"human input"}}}
+		default:
+		}
+	}
+	return nil
+}
+
 func (h *holder) follow(o Order) answer {
-	h.endWithLease()      // nothing is done after it, however late the timer is
+	h.endWithLease() // nothing is done after it, however late the timer is
+	if o.Do != "close" && o.Do != "end" {
+		if err := h.humanInput(); err != nil {
+			return failure(err)
+		}
+	}
 	if o.Do == "status" { // also while a long order runs
 		select {
 		case <-h.done:
@@ -331,14 +362,30 @@ func (h *holder) follow(o Order) answer {
 			h.state.LeaseUntil = o.Until
 		}
 		h.mu.Unlock()
+	case "playing":
+		if run := h.state.current(); run == nil || run.Request != o.Request {
+			err = errors.New("playback requires this request's active run")
+		}
 	case "begin":
 		a.Run, err = h.begin(o)
 	case "end":
 		a.Run, err = h.endRun(o.Request)
+	case "persist":
+		err = h.writeSetting(o.Device, o.Args[0], o.Args[1], o.Args[2], true)
+	case "keep":
+		err = h.keep(Change{Device: o.Device, What: o.Args[0]})
 	case "set":
 		err = h.set(o.Device, o.Args[0], o.Args[1], o.Args[2])
-	case "clear":
-		err = h.clear(o.Device, o.Args[0])
+	case "pair":
+		err = h.pair(o.Device, o.Args[0])
+	case "clear", "can-clear", "shared-clear":
+		if !slices.Contains(h.state.Apps, o.Args[0]) || slices.Contains(services, o.Args[0]) {
+			err = errors.New("cleanup requires a disposable test app in this session")
+		} else if h.state.current() != nil {
+			err = errors.New("cannot clear data during an active test")
+		} else if err = h.checkCleanup(o.Device, o.Args[0]); err == nil && o.Do != "can-clear" {
+			err = h.clear(o.Device, o.Args[0])
+		}
 	case "did":
 		err = h.did(Change{Device: o.Device, What: o.Args[0], Undo: o.Args[1]})
 	default:
@@ -375,7 +422,21 @@ func (h *holder) change(x *hold, c Change) error {
 	return nil
 }
 
+func (h *holder) keep(c Change) error {
+	if _, err := h.on(c.Device); err != nil {
+		return err
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.state.Persistent = append(h.state.Persistent, c)
+	return h.state.save()
+}
+
 func (h *holder) set(name, space, key, value string) error {
+	return h.writeSetting(name, space, key, value, false)
+}
+
+func (h *holder) writeSetting(name, space, key, value string, persist bool) error {
 	x, err := h.on(name)
 	if err != nil {
 		return err
@@ -392,7 +453,15 @@ func (h *holder) set(name, space, key, value string) error {
 		c.Undo = "settings put " + space + " " + quote(key) + " " + quote(old)
 	}
 	// Set again, it still goes back to its first value, which is noted.
-	if !slices.ContainsFunc(h.state.Changes, func(o Change) bool { return o.Device == name && o.Check == get }) {
+	temporary := slices.ContainsFunc(h.state.Changes, func(o Change) bool { return o.Device == name && o.Check == get })
+	if persist {
+		if temporary || (space == "secure" && key == "default_input_method") {
+			return errors.New("this session already restores that setting")
+		}
+		if err := h.keep(Change{Device: name, What: space + " " + key}); err != nil {
+			return err
+		}
+	} else if !temporary {
 		if err := h.change(x, c); err != nil {
 			return err
 		}
@@ -438,6 +507,13 @@ func (h *holder) end(early string, dropped bool) *Report {
 	defer h.orders.Unlock()
 	if h.ended {
 		return h.state.Report
+	}
+	for _, x := range h.links {
+		select {
+		case <-x.lock.human:
+			early = "human input on " + x.device.Name
+		default:
+		}
 	}
 	h.ended = true
 	h.stopWatch()
@@ -574,7 +650,9 @@ func (l *link) own() int {
 func (h *holder) release() {
 	for _, x := range h.links {
 		if x.lock != nil {
-			x.lock.drop()
+			if err := x.lock.drop(h.now()); err != nil {
+				fmt.Fprintln(h.problem, "could not record human takeover on", x.device.Name, err)
+			}
 		}
 		x.stop()
 	}

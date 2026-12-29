@@ -20,19 +20,24 @@ import (
 
 	"github.com/YgorPerez/devq/internal/dirs"
 	"github.com/YgorPerez/devq/internal/guard"
+	"github.com/YgorPerez/devq/internal/request"
 )
 
 // Plan is what a session is opened for.
 type Plan struct {
-	Devices    []string  `json:"devices"` // the keeper's own first
-	Holder     string    `json:"holder"`
-	Request    int       `json:"request"`
-	LeaseUntil time.Time `json:"lease_until"`
-	Apps       []string  `json:"apps"` // the packages the tests open
+	Released     map[string]time.Time  `json:"released,omitempty"`
+	Requirements *request.Requirements `json:"requirements,omitempty"`
+	Build        request.Build         `json:"build,omitzero"`
+	Devices      []string              `json:"devices"` // the keeper's own first
+	Holder       string                `json:"holder"`
+	Request      int                   `json:"request"`
+	LeaseUntil   time.Time             `json:"lease_until"`
+	Apps         []string              `json:"apps"` // the packages the tests open
 }
 
 // State is a session as its file on this machine keeps it.
 type State struct {
+	Persistent []Change `json:"persistent,omitempty"`
 	Plan
 	OpenedAt time.Time        `json:"opened_at"`
 	PID      int              `json:"pid"` // of the process that holds it
@@ -83,6 +88,7 @@ type Loss struct {
 
 // Report is how a session ended.
 type Report struct {
+	Persistent []Change  `json:"persistent,omitempty"`
 	Devices    []string  `json:"devices"`
 	OpenedAt   time.Time `json:"opened_at"`
 	ClosedAt   time.Time `json:"closed_at"`
@@ -183,7 +189,7 @@ func (s *State) forget() error {
 
 // report starts the report of a session that ends now.
 func (s *State) report(now time.Time, early string) *Report {
-	r := &Report{Devices: s.Devices, OpenedAt: s.OpenedAt, ClosedAt: now, EndedEarly: early, Runs: s.Runs,
+	r := &Report{Persistent: s.Persistent, Devices: s.Devices, OpenedAt: s.OpenedAt, ClosedAt: now, EndedEarly: early, Runs: s.Runs,
 		PutBack: []string{}, NotPutBack: []Loss{}, Left: []string{}}
 	if r.Runs == nil {
 		r.Runs = []*Run{}

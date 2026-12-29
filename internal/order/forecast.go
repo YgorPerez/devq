@@ -115,7 +115,7 @@ func (b playedBlock) minutes(all []*request.Request) (lasts, left int) {
 		lasts += r.Remaining()
 	}
 	last := b.requests[len(b.requests)-1]
-	if _, limited := PauseAt(all, last); limited && lasts > blockMinutes {
+	if _, limited := ReassessAt(all, last); limited && !last.Unbroken && lasts > blockMinutes {
 		left = min(lasts-blockMinutes, last.Remaining())
 	}
 	return lasts - left, left

@@ -238,8 +238,14 @@ func TestAStandbyKnowsItsPrimary(t *testing.T) {
 	}
 	says(t, lt.RunProgram("", lt.Installed(), "doctor"), 1, "WIN", "never given a sign of life")
 	w.Machine("WIN").SetUpWatch("", "tcl")
-	w.Machine("WIN").Watch()
-	lt.healthy()
+	primary := w.Machine("WIN").Watch()
+	says(t, lt.examine(), 0, "installed as standby", "standby waiting for WIN")
+	primary.Kill()
+	for range 4 {
+		w.SetClock(w.Now.Add(4 * time.Minute))
+		lt.Asleep()
+	}
+	says(t, lt.examine(), 0, "standby serving for WIN", "last sign of life: 2026-12-28T12:16:00Z")
 }
 
 func TestARequesterGetsNoWatcherAndNeedsNoAdb(t *testing.T) {
@@ -259,7 +265,7 @@ func TestARequesterGetsNoWatcherAndNeedsNoAdb(t *testing.T) {
 	if out := note.devq("list", "--json"); !strings.Contains(out, id) {
 		t.Error(out)
 	}
-	note.healthy()
+	says(t, note.examine(), 0, "role: requester", "guard coverage: 0/0", "policy: requester only", "watcher and keeper model: not applicable")
 
 	// What the guard knows of a device can be corrected here too.
 	note.ok(`{"devices": {"tcl": {"serial": "X99TCLSERIAL"}}}`, note.Installed(), "install", "--settings", "-")

@@ -395,7 +395,7 @@ func TestDownloadOverwritesNothingAndStaysInItsFolder(t *testing.T) {
 	refused(t, win.Run("download", id, "--to", filepath.Dir(mine)), 1, mine, "another content")
 	sameFile(t, mine, []byte("mine"))
 
-	good := win.OK("show", id)
+	good := win.OK("show", id, "--raw")
 	var hostile []string
 	names := []string{"../app.apk", "..", `a\\b.apk`, "/app.apk", "C:app.apk", "nul", `a\nb`}
 	for i, name := range names {

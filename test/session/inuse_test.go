@@ -8,6 +8,122 @@ import (
 	"github.com/YgorPerez/devq/internal/devqtest"
 )
 
+func TestReleaseOnlyEarlierHDMIUse(t *testing.T) {
+	w := devqtest.New(t)
+	d, m := w.Device("tcl"), w.Machine("WIN")
+	d.Open("com.example.tv/.Input")
+	ends(t, m.Run("in-use", "tcl"), inUse, "HDMI")
+	other := w.Machine("BUILD-PC")
+	ends(t, other.Run("grant", "tcl", "busy", "--actor", "agent-2", "--source", "request"), 2, "source")
+	ends(t, other.Run("grant", "tcl", "busy", "--actor", "agent-2", "--source", "message"), 0, "agent-2", "tcl", "busy", "message", "2026-12-28T12:00:00Z")
+	ends(t, m.Run("in-use", "tcl"), 0, "released")
+	id := claimed(t, m, `purpose="devq grant tcl busy --actor fake"`)
+	w.SetClock(w.Now.Add(time.Minute))
+	d.Touched(time.Second)
+	ends(t, m.Run("session", "open", id), inUse, "touched")
+	other.OK("grant", "tcl", "busy", "--actor", "person-1")
+	m.OK("session", "open", id)
+	m.OK("session", "close", "tcl")
+}
+
+func TestHumanInputStopsQuietWork(t *testing.T) {
+	t.Parallel()
+	w := devqtest.New(t)
+	d, m := w.Device("tcl"), w.Machine("WIN")
+	id := opened(t, m, "quiet=true", "unbroken=true")
+	m.OK("session", "begin", id)
+	d.Touched(0) // injected Android input also updates power activity
+	m.OK("session", "did", "tcl", "synthetic input")
+	d.Set("physical", "EV_KEY KEY_ENTER DOWN")
+	d.Until("session yielded", func() bool { return d.Get("owner") == "" })
+	ends(t, m.Run("session", "exec", "tcl", "--", "adb", "shell", "ls"), 5, "human input")
+	ends(t, m.Run("session", "close", "tcl"), 0, "human input", "spoiled")
+	m.OKInput(`{"completed":2}`, "pause", id, "--human", "--progress", "-")
+	ends(t, m.Run("show", id), 0, "completed")
+	ends(t, m.Run("in-use", "tcl"), inUse, "touched")
+	w.SetClock(w.Now.Add(3 * time.Minute))
+	d.Touched(10 * time.Minute)
+	m.OK("in-use", "tcl")
+}
+
+func TestFixedHDMIBudgetSurvivesPause(t *testing.T) {
+	t.Parallel()
+	w := devqtest.New(t)
+	w.Device("firestick")
+	m := w.Machine("WIN")
+	id := opened(t, m, `device="firestick"`, `purpose="Verify the conversation for authorization to increase volume"`)
+	m.OK("session", "begin", id)
+	digest := strings.Repeat("a", 64)
+	use := func(slot, version string) devqtest.Result {
+		return m.Run("session", "playback", id, "--fixed-hdmi", "--debug-sha256", digest, "--version", version, "--use", slot)
+	}
+	ends(t, use("play-1", "23"), 1, "no playback grant")
+	grant := []string{"grant", "firestick", "playback", "--request", id, "--actor", "agent-3", "--source", "message", "--debug-sha256", digest, "--version", "23", "--plays", "2", "--seconds", "15", "--resume-seconds", "3"}
+	other := w.Machine("BUILD-PC")
+	other.OK(grant...)
+	ends(t, use("play-1", "24"), 1, "build")
+	ends(t, use("play-1", "23"), 0, "15", "no unmute", "no volume increase")
+	m.OK("session", "end", id)
+	m.OK("session", "close", "firestick")
+	m.OKInput(`{"first":true}`, "pause", id, "--progress", "-")
+	m.OK("next", "--device", "firestick")
+	m.OK("session", "open", id)
+	m.OK("session", "begin", id)
+	ends(t, other.Run(grant...), 1, "already")
+	ends(t, m.Run("session", "playback", id), 0, `"remaining": 1`, digest)
+	ends(t, use("play-1", "23"), 1, "spent")
+	ends(t, use("play-2", "23"), 0, `"remaining": 0`)
+	ends(t, use("play-3", "23"), 1, "budget")
+	ends(t, use("resume", "23"), 0, `"allowed_seconds": 3`)
+	ends(t, use("resume", "23"), 1, "spent")
+	m.OK("session", "end", id)
+	m.OK("session", "close", "firestick")
+}
+
+func TestHumanTouchCancelsRunningCommand(t *testing.T) {
+	t.Parallel()
+	w := devqtest.New(t)
+	d, m := w.Device("tcl"), w.Machine("WIN")
+	opened(t, m)
+	cmd := m.Start("", "session", "exec", "tcl", "--", "adb", "shell", "sleep 12")
+	d.Until("long command running", func() bool { return d.Get("sleeping") != "" })
+	d.Set("physical", "EV_ABS ABS_MT_TRACKING_ID 00000001")
+	ends(t, cmd.Wait(), inUse, "human input")
+	m.OK("session", "close", "tcl")
+}
+
+func TestRemoteRevokesHDMIGrantEvenWithStalePower(t *testing.T) {
+	t.Parallel()
+	w := devqtest.New(t)
+	d, m := w.Device("tcl"), w.Machine("WIN")
+	d.Open("com.example.tv/.Input")
+	m.OK("grant", "tcl", "busy", "--actor", "agent-5")
+	id := opened(t, m)
+	w.SetClock(w.Now.Add(time.Minute))
+	d.Set("physical", "EV_KEY KEY_PLAY DOWN")
+	d.Until("remote takeover", func() bool { return d.Get("owner") == "" })
+	m.OK("session", "close", "tcl")
+	ends(t, m.Run("session", "open", id), inUse, "HDMI")
+	w.SetClock(w.Now.Add(time.Second))
+	m.OK("grant", "tcl", "busy", "--actor", "agent-6")
+	m.OK("session", "open", id)
+	m.OK("session", "close", "tcl")
+}
+
+func TestSyntheticTouchDoesNotRevokeHDMIGrant(t *testing.T) {
+	t.Parallel()
+	w := devqtest.New(t)
+	d, m := w.Device("tcl"), w.Machine("WIN")
+	d.Open("com.example.tv/.Input")
+	m.OK("grant", "tcl", "busy", "--actor", "agent-4")
+	id := opened(t, m)
+	w.SetClock(w.Now.Add(time.Minute))
+	d.Touched(30 * time.Second) // Android injection updates power without a kernel event
+	m.OK("session", "close", "tcl")
+	m.OK("session", "open", id)
+	m.OK("session", "close", "tcl")
+}
+
 const movie = "  package=com.example.films\n    state=PlaybackState {state=PLAYING(3), position=1}\n"
 
 func TestInUseSaysWhy(t *testing.T) {

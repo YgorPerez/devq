@@ -18,6 +18,10 @@ import (
 var ErrMissing = errors.New("nothing starts the watcher when you sign in")
 
 func run(program string, args ...string) (string, error) {
+	return runCommand(true, program, args...)
+}
+
+func runCommand(includeOutputOnError bool, program string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, program, args...)
@@ -27,7 +31,11 @@ func run(program string, args ...string) (string, error) {
 	var out, errs bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errs
 	if err := cmd.Run(); err != nil {
-		said := strings.Join(strings.Fields(out.String()+" "+errs.String()), " ")
+		said := errs.String()
+		if includeOutputOnError {
+			said = out.String() + " " + said
+		}
+		said = strings.Join(strings.Fields(said), " ")
 		return out.String(), fmt.Errorf("%s %s: %w: %s", program, strings.Join(args, " "), err, said)
 	}
 	return out.String(), nil

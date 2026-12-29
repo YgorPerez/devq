@@ -52,11 +52,21 @@ func (o *opened) load() (*queue, error) {
 	for _, broken := range q.Broken() {
 		fmt.Fprintln(o.stderr, "warning:", broken)
 	}
+	q.Expire(o.now)
 	return &queue{q, o.now}, nil
 }
 
 func (o *opened) change(message string, change func(*queue) error) error {
-	return o.store.Change(message, o.now, func(q *store.Queue) error { return change(&queue{q, o.now}) })
+	return o.store.Change(message, o.now, func(q *store.Queue) error {
+		q.Expire(o.now)
+		current := &queue{q, o.now}
+		before := current.transitions()
+		if err := change(current); err != nil {
+			return err
+		}
+		current.recordChanges(before)
+		return nil
+	})
 }
 
 func list(e env, args []string) error {
@@ -80,7 +90,10 @@ func list(e env, args []string) error {
 	if err != nil {
 		return err
 	}
-	shown := order.Forecast(q.Requests, q.away(o.awayNow()), q.now)
+	incidents := map[string]store.Incident{}
+	away := q.away(o.awayNow(incidents))
+	holds := order.Holds(q.Requests, away)
+	shown := order.Forecast(q.Requests, away, q.now)
 	if *all {
 		for _, r := range q.Requests {
 			if r.State.Closed() {
@@ -92,10 +105,11 @@ func list(e env, args []string) error {
 		return *name != "" && r.Device != *name && r.PoolName != *name && !slices.Contains(r.Devices(), *name)
 	})
 	if *asJSON {
-		if shown == nil {
-			shown = []order.Entry{}
+		rows := make([]described, len(shown))
+		for i, r := range shown {
+			rows[i] = described{r, q.describe(r, holds[r.ID], away, incidents)}
 		}
-		return e.printJSON(shown)
+		return e.printJSON(rows)
 	}
 	off := q.OffAt(q.now)
 	for _, d := range slices.Sorted(maps.Keys(off)) {
@@ -108,7 +122,7 @@ func list(e env, args []string) error {
 		return err
 	}
 	w := tabwriter.NewWriter(e.stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "ID\tDEVICE\tSTATE\tPLACE\tURGENCY\tMINUTES\tWHY\tREQUESTER\tPURPOSE")
+	fmt.Fprintln(w, "ID\tDEVICE\tSTATE\tPLACE\tURGENCY\tMINUTES\tWHY\tREQUESTER\tPURPOSE\tWAIT")
 	for _, r := range shown {
 		devices := r.Device
 		if r.SecondDevice != "" {
@@ -118,14 +132,21 @@ func list(e env, args []string) error {
 		if r.Place > 0 {
 			place = strconv.Itoa(r.Place)
 		}
-		fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n",
-			r.ID, devices, r.State, place, r.Urgency, r.Remaining(), oneLine(r.Why), oneLine(r.Requester), oneLine(r.Purpose))
+		fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\t%s\n",
+			r.ID, devices, r.State, place, r.Urgency, r.Remaining(), oneLine(r.Why), oneLine(r.Requester), oneLine(r.Purpose), q.describe(r, holds[r.ID], away, incidents).summary(r.Why))
 	}
 	return w.Flush()
 }
 
-func show(e env, args []string) error {
-	id, err := parseID(newFlags(), args)
+func show(e env, args []string) error { return inspect(e, args, false) }
+
+func inspect(e env, args []string, onlyWait bool) error {
+	flags := newFlags()
+	var raw bool
+	if !onlyWait {
+		flags.BoolVar(&raw, "raw", false, "")
+	}
+	id, err := parseID(flags, args)
 	if err != nil {
 		return err
 	}
@@ -133,7 +154,7 @@ func show(e env, args []string) error {
 	if err != nil {
 		return err
 	}
-	q, err := o.store.Load()
+	q, err := o.load()
 	if err != nil {
 		return err
 	}
@@ -141,7 +162,28 @@ func show(e env, args []string) error {
 	if err != nil {
 		return err
 	}
-	return e.printJSON(r)
+	if raw {
+		return e.printJSON(r)
+	}
+	entry := order.Entry{Request: r}
+	incidents := map[string]store.Incident{}
+	var hold string
+	var away map[string]string
+	if !r.State.Closed() {
+		away = q.away(o.awayNow(incidents))
+		hold = order.Holds(q.Requests, away)[id]
+		for _, row := range order.Forecast(q.Requests, away, q.now) {
+			if row.ID == id {
+				entry = row
+				break
+			}
+		}
+	}
+	x := q.describe(entry, hold, away, incidents)
+	if onlyWait {
+		return e.printJSON(x)
+	}
+	return e.printJSON(described{entry, x})
 }
 
 func cancel(e env, args []string) error {

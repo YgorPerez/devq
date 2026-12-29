@@ -7,6 +7,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
+	"time"
 )
 
 // Inspect returns the queue's store for a look that changes nothing here: unlike
@@ -14,15 +16,43 @@ import (
 func Inspect() (*Store, error) { return locate() }
 
 // Reach asks the remote where the queue and the signs stand. It changes nothing.
-func (s *Store) Reach() error {
+func (s *Store) Reach() (string, error) {
 	dir := s.repo
 	if _, err := os.Stat(dir); err != nil {
 		dir = os.TempDir() // there is no copy yet, and asking needs none
 	}
-	if _, err := s.lookAt(dir); err != nil {
-		return s.unreachable(err, false)
+	head, err := s.lookAt(dir)
+	if err != nil {
+		return "", s.unreachable(err, false)
 	}
-	return nil
+	return head, nil
+}
+
+// Snapshot reads only what is already here. Never fetch during doctor.
+func (s *Store) Snapshot(head string) (*Queue, error) {
+	if head != "" && !s.complete(head) {
+		return nil, nil
+	}
+	files, err := s.files(head)
+	if err != nil {
+		return nil, err
+	}
+	return parse(files)
+}
+
+// LastRenewal reports the last extension of a running lease. A batch
+// renewal changes each mate's file under the same commit. A new claim
+// replaces that evidence, even if the keeper is the same.
+func (s *Store) LastRenewal(id int) (time.Time, error) {
+	out, err := s.git(nil, "log", "-1", "--format=%cI%n%s", s.head, "--", fileOf(id))
+	if err != nil {
+		return time.Time{}, err
+	}
+	at, subject, _ := strings.Cut(string(out), "\n")
+	if !strings.HasPrefix(subject, "Renew the lease of request ") {
+		return time.Time{}, nil
+	}
+	return time.Parse(time.RFC3339, strings.TrimSpace(at))
 }
 
 // OwnSign is the sign that this machine left last, from its own copy, or nil when

@@ -123,6 +123,10 @@ func (d Folder) Run(script string) string {
 			}
 		case w[0] == "pm" && w[1] == "list":
 			out.WriteString(d.Get("packages"))
+		case w[0] == "pm" && w[1] == "clear" && w[2] == "com.example.app":
+			d.Remove("downloads")
+			d.Remove("permanent")
+			fmt.Fprintln(&out, "Success")
 		case w[0] == "pm":
 			fmt.Fprintln(&out, "Success")
 		case w[0] == "kill":

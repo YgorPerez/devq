@@ -180,8 +180,15 @@ func TestAnOfflineRequesterGetsTheFilesLater(t *testing.T) {
 	t.Parallel()
 	r := newRun(t)
 	back := r.note.GoOffline()
-	refused(t, r.finish(r.win), 0, "demo-note", "offline", "devq send 1")
-	refused(t, r.win.Run("send"), 4, "demo-note", "offline")
+	check := func(result devqtest.Result, code int) {
+		t.Helper()
+		refused(t, result, code, "offline", "Online=false", "ping", "tailscale status", "devq send 1")
+		if strings.Contains(result.Stderr, r.note.Name) || strings.Contains(result.Stderr, "100.64.") {
+			t.Error("offline diagnostic exposed the destination")
+		}
+	}
+	check(r.finish(r.win), 0)
+	check(r.win.Run("send", r.id), 4)
 	if sends(r.win) > 0 {
 		t.Error("devq sent to an offline machine")
 	}
@@ -202,17 +209,30 @@ func TestAnotherMachineOfTheRequesterFetches(t *testing.T) {
 	laptop.JoinTailnetOnLinux()
 	refused(t, r.finish(r.win), 0)
 	r.note.OK("fetch", r.id)
-	r.w.Now = r.w.Now.Add(time.Minute)
+	r.w.Device("tcl") // share the moving clock with the running fetch
+	r.w.SetClock(r.w.Now.Add(time.Minute))
 	fetch := laptop.Start("", "fetch", r.id, "--every", "20ms", "--limit", "60s")
 	for start := time.Now(); delivery(t, r.win, r.id)["machine"] != "BUILD-PC"; time.Sleep(20 * time.Millisecond) {
 		if time.Since(start) > 30*time.Second {
 			t.Fatal("fetch did not ask for the files")
 		}
 	}
+	r.w.SetClock(r.w.Now.Add(3 * time.Minute))
 	r.win.OK("send", r.id)
 	got := fetch.Wait()
 	refused(t, got, 0)
 	r.received(t, got.Stdout)
+	checkReceipt := func() {
+		t.Helper()
+		d := delivery(t, r.win, r.id)
+		if d["asked_at"] != "2026-12-28T12:01:00Z" || d["delivered_at"] != "2026-12-28T12:04:00Z" {
+			t.Errorf("wrong request or receipt time: %v", d)
+		}
+	}
+	checkReceipt()
+	r.w.SetClock(r.w.Now.Add(time.Minute))
+	r.received(t, laptop.OK("fetch", r.id))
+	checkReceipt()
 }
 
 func TestAFailedSendIsReportedAndCanBeRepeated(t *testing.T) {

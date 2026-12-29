@@ -31,26 +31,27 @@ const (
 
 // Spec is what the caller of submit writes.
 type Spec struct {
-	Format        int      `json:"format"`
-	Device        string   `json:"device"`
-	SecondDevice  string   `json:"second_device,omitempty"`
-	Requester     string   `json:"requester"`
-	Purpose       string   `json:"purpose"`
-	Build         Build    `json:"build"`
-	Setup         string   `json:"setup"`
-	Steps         []string `json:"steps,omitempty"`
-	Script        string   `json:"script,omitempty"`
-	Measure       []string `json:"measure"`
-	Apps          []string `json:"apps,omitempty"` // the packages the test opens
-	Minutes       int      `json:"minutes"`
-	Unbroken      bool     `json:"unbroken,omitempty"`
-	Quiet         bool     `json:"quiet,omitempty"` // nothing looks at the device during the run
-	Urgency       Urgency  `json:"urgency"`
-	UrgencyReason string   `json:"urgency_reason,omitempty"`
-	ReleaseCommit string   `json:"release_commit,omitempty"`
-	ReleaseLock   string   `json:"release_lock,omitempty"`  // the name that holds the release lock
-	ReleaseNotes  []string `json:"release_notes,omitempty"` // what is new, for those who use the app
-	Follows       int      `json:"follows,omitempty"`
+	Requirements  *Requirements `json:"requirements,omitempty"`
+	Format        int           `json:"format"`
+	Device        string        `json:"device"`
+	SecondDevice  string        `json:"second_device,omitempty"`
+	Requester     string        `json:"requester"`
+	Purpose       string        `json:"purpose"`
+	Build         Build         `json:"build"`
+	Setup         string        `json:"setup"`
+	Steps         []string      `json:"steps,omitempty"`
+	Script        string        `json:"script,omitempty"`
+	Measure       []string      `json:"measure"`
+	Apps          []string      `json:"apps,omitempty"` // the packages the test opens
+	Minutes       int           `json:"minutes"`
+	Unbroken      bool          `json:"unbroken,omitempty"`
+	Quiet         bool          `json:"quiet,omitempty"` // nothing looks at the device during the run
+	Urgency       Urgency       `json:"urgency"`
+	UrgencyReason string        `json:"urgency_reason,omitempty"`
+	ReleaseCommit string        `json:"release_commit,omitempty"`
+	ReleaseLock   string        `json:"release_lock,omitempty"`  // the name that holds the release lock
+	ReleaseNotes  []string      `json:"release_notes,omitempty"` // what is new, for those who use the app
+	Follows       int           `json:"follows,omitempty"`
 }
 
 // Build is what the test runs on. Exactly one field is set.
@@ -216,6 +217,9 @@ func (s Spec) check(problem func(field, format string, args ...any)) {
 	text("requester", s.Requester, "who asks, such as project, ticket and T3 server")
 	text("purpose", s.Purpose, "what the test is for")
 	s.Build.check(problem)
+	if s.Requirements != nil {
+		s.Requirements.check(s.Build, problem)
+	}
 	text("setup", s.Setup, "the setup key, equal for requests that can share one setup")
 	switch {
 	case len(s.Steps) > 0 && s.Script != "":

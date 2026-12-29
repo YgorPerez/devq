@@ -136,6 +136,7 @@ func TestTheRedmiIsFoundWhereItAnnouncesItselfOrOverUSB(t *testing.T) {
 			t.Parallel()
 			w := devqtest.New(t)
 			redmi, win := w.DeviceAt(c.at), w.Machine("WIN")
+			redmi.Says(serial, "Redmi Note 11 Pro")
 			win.Env = append(win.Env, "FAKE_ADB_MDNS="+c.mdns)
 			id := opened(t, win, `device="redmi"`)
 			win.OK("session", "exec", "redmi", "--", "adb", "shell", "settings put global seen yes")
@@ -205,4 +206,21 @@ func TestTheEnvironmentWorksInAShell(t *testing.T) {
 			t.Error("the command did not arrive")
 		}
 	}
+}
+
+func TestStaleTransportIsGoneBeforeUsingAnnouncedRoute(t *testing.T) {
+	t.Parallel()
+	w := devqtest.New(t)
+	w.Device("redmi").Set("state-error", "device offline")
+	const serial = "TESTPHONE0000001"
+	const route = "10.123.45.77:41234"
+	w.DeviceAt(route).Says(serial, "Redmi Note 11 Pro")
+	win := w.Machine("WIN")
+	win.Env = append(win.Env, "FAKE_ADB_MDNS=adb-"+serial+"-a1B2c3\t_adb-tls-connect._tcp\t"+route)
+	opened(t, win, `device="redmi"`)
+	list := win.OK("session", "exec", "redmi", "--", "adb", "devices")
+	if strings.Count(list, " device ") != 1 || !strings.Contains(list, route) {
+		t.Errorf("session routes: %s", list)
+	}
+	win.OK("session", "close", "redmi")
 }

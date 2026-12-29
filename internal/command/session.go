@@ -4,14 +4,17 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"regexp"
 	"runtime"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/YgorPerez/devq/internal/proc"
 	"github.com/YgorPerez/devq/internal/request"
 	"github.com/YgorPerez/devq/internal/session"
+	"github.com/YgorPerez/devq/internal/t3"
 )
 
 // Exit codes of the session commands and in-use.
@@ -25,11 +28,13 @@ const (
 const (
 	sessionUsage = `open <id> [--app package]... [--keeper name] [--machine name]
   devq session begin <id> | end <id>
+  devq session playback <id> [--use play-N|resume --fixed-hdmi --debug-sha256 digest --version version]
   devq session exec <device> -- <command>...
   devq session env <device> [--shell sh | powershell]
-  devq session set <device> <system | secure | global> <key> <value>
-  devq session clear <device> <package>
-  devq session did <device> <what> [--undo command]
+  devq session set <device> <system | secure | global> <key> <value> [--persist]
+  devq session pair <device> <peer>
+  devq session clear <device> <package> [--shared --notify thread ...]
+  devq session did <device> <what> [--undo command | --persist]
   devq session status <device> | close <device>`
 	sessionAbout = `for keepers: have the devices of a claimed request to yourself, until close or the end of the lease;
       begin and end go around each run and say whether something spoiled it (exit code 8);
@@ -44,8 +49,8 @@ func sessionCommand(e env, args []string) error {
 	}
 	what, args := args[0], args[1:]
 	do, ok := map[string]func(env, []string) error{
-		"open": sessionOpen, "begin": sessionBegin, "end": sessionEnd, "exec": sessionExec, "env": sessionEnv,
-		"set": sessionSet, "clear": sessionClear, "did": sessionDid, "status": sessionStatus, "close": sessionClose,
+		"playback": playback, "open": sessionOpen, "begin": sessionBegin, "end": sessionEnd, "exec": sessionExec, "env": sessionEnv,
+		"set": sessionSet, "pair": sessionPair, "clear": sessionClear, "did": sessionDid, "status": sessionStatus, "close": sessionClose,
 		"hold": func(e env, _ []string) error { return session.Hold(os.Stdin, os.Stdout, e.stderr) }, // what open starts
 		"help": func(env, []string) error { _, err := parse(newFlags(), []string{"-h"}); return err },
 	}[strings.TrimLeft(what, "-")]
@@ -57,6 +62,10 @@ func sessionCommand(e env, args []string) error {
 
 // sessionExit gives each reason why there is no session its exit code.
 func sessionExit(err error) error {
+	var ended *session.Ended
+	if errors.As(err, &ended) && strings.HasPrefix(ended.Report.EndedEarly, "human input") {
+		return exitError{exitInUse, err.Error()}
+	}
 	var used *session.InUse
 	var busy *session.Busy
 	var offline *session.Offline
@@ -117,7 +126,7 @@ func lookAt(e env, name string) (v session.Verdict, err error) {
 	} else if s != nil {
 		return v, exitError{exitHeld, fmt.Sprintf("a session of %s is open on this machine, by %s; the device was not looked at", name, s.Holder)}
 	}
-	v, err = session.Look(name)
+	v, err = session.Look(name, q.Released(name))
 	return v, sessionExit(err)
 }
 
@@ -165,7 +174,14 @@ func sessionOpen(e env, args []string) error {
 			devices = append(devices, name)
 		}
 	}
-	s, err := session.Open(session.Plan{Devices: devices, Holder: r.Run.String(), Request: id, LeaseUntil: r.Run.LeaseUntil, Apps: apps}, "session", "hold")
+	released := map[string]time.Time{}
+	for _, name := range devices {
+		released[name] = q.Released(name)
+	}
+	s, err := session.Open(session.Plan{
+		Released: released, Devices: devices, Holder: r.Run.String(), Request: id, LeaseUntil: r.Run.LeaseUntil, Apps: apps,
+		Requirements: r.Requirements, Build: request.Build{APK: r.Build.APK},
+	}, "session", "hold")
 	if err != nil {
 		return err
 	}
@@ -205,6 +221,9 @@ func sessionBegin(e env, args []string) error {
 	s, err := session.Find(r.KeeperDevice())
 	if err != nil {
 		return err
+	}
+	if r.Requirements != nil && (s.Request != id || s.Requirements == nil) {
+		return fmt.Errorf("open a checked session for request %d first", id)
 	}
 	for _, name := range r.Devices() {
 		if !slices.Contains(s.Devices, name) {
@@ -310,14 +329,35 @@ func sessionExec(_ env, args []string) error {
 	if err != nil {
 		return err
 	}
-	code, err := proc.Become(program, rest)
-	if err != nil {
+	// Keep control of this child so even a long script yields when the
+	// holder detects input. Status is local and never probes the device.
+	cmd := exec.Command(program, rest...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	if err := proc.StartTied(cmd); err != nil {
 		return err
 	}
-	if code != 0 {
-		return exitError{code: code}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case err := <-done:
+			var exit *exec.ExitError
+			if errors.As(err, &exit) {
+				return exitError{code: exit.ExitCode()}
+			}
+			return err
+		case <-tick.C:
+			if _, _, err := s.Tell(session.Order{Do: "status"}); err != nil {
+				if killErr := cmd.Process.Kill(); killErr != nil && !errors.Is(killErr, os.ErrProcessDone) {
+					return errors.Join(err, killErr)
+				}
+				<-done
+				return err
+			}
+		}
 	}
-	return nil
 }
 
 func sessionEnv(e env, args []string) error {
@@ -381,6 +421,11 @@ func posixPath(path string) string {
 var settingName = regexp.MustCompile(`^[\w.:-]+$`)
 
 func sessionSet(_ env, args []string) error {
+	action := "set"
+	if len(args) == 5 && args[4] == "--persist" {
+		action = "persist"
+		args = args[:4]
+	}
 	if len(args) != 4 { // not parse, since a value may be -1
 		return usageError("needs the device, the namespace, the key and the value")
 	}
@@ -395,19 +440,81 @@ func sessionSet(_ env, args []string) error {
 	if !settingName.MatchString(pos[2]) || pos[3] == "" || strings.ContainsAny(pos[3], "\r\n") {
 		return usageError("this is not a setting and a value of one line")
 	}
-	_, _, err = s.Tell(session.Order{Do: "set", Device: pos[0], Args: pos[1:]})
+	_, _, err = s.Tell(session.Order{Do: action, Device: pos[0], Args: pos[1:]})
+	return err
+}
+
+func sessionPair(e env, args []string) error {
+	pos, err := parse(newFlags(), args, "the device", "its peer")
+	if err != nil {
+		return err
+	}
+	s, err := findSession(pos[0])
+	if err != nil {
+		return err
+	}
+	if len(s.Devices) != 2 || pos[0] == pos[1] || !slices.Contains(s.Devices, pos[1]) {
+		return errors.New("open one keeper session holding both endpoints")
+	}
+	if _, _, err = s.Tell(session.Order{Do: "pair", Device: pos[0], Args: pos[1:]}); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(e.stdout, "Verified dedicated pairing between %s and %s.\n", pos[0], pos[1])
 	return err
 }
 
 func sessionClear(_ env, args []string) error {
-	s, pos, err := sessionOf(args, "the package")
+	flags := newFlags()
+	shared := flags.Bool("shared", false, "")
+	var notify []string
+	flags.Func("notify", "", func(id string) error {
+		if err := t3.CheckThread(id); err != nil {
+			return err
+		}
+		if !slices.Contains(notify, id) {
+			notify = append(notify, id)
+		}
+		return nil
+	})
+	pos, err := parse(flags, args, "the device", "the package")
+	if err != nil {
+		return err
+	}
+	if *shared != (len(notify) > 0) {
+		return usageError("shared cleanup requires --shared and --notify for each affected agent")
+	}
+	s, err := findSession(pos[0])
 	if err != nil {
 		return err
 	}
 	if !request.PackageName.MatchString(pos[1]) {
 		return usageError("%q is not the name of an Android package", pos[1])
 	}
-	_, _, err = s.Tell(session.Order{Do: "clear", Device: pos[0], Args: pos[1:]})
+	order := session.Order{Do: "clear", Device: pos[0], Args: pos[1:]}
+	if *shared {
+		order.Do = "can-clear"
+		if _, _, err := s.Tell(order); err != nil {
+			return err
+		}
+		settings, err := readWatchSettings()
+		if err != nil {
+			return err
+		}
+		if settings == nil {
+			return errors.New("shared cleanup requires T3 settings to notify affected agents")
+		}
+		server := settings.server()
+		if err := server.Check(); err != nil {
+			return err
+		}
+		for _, thread := range notify {
+			if err := server.Send(thread, fmt.Sprintf("The keeper plans to clear shared development data for %s on %s before testing.", pos[1], pos[0])); err != nil {
+				return fmt.Errorf("shared cleanup stopped before deletion: %w", err)
+			}
+		}
+		order.Do = "shared-clear"
+	}
+	_, _, err = s.Tell(order)
 	return err
 }
 
@@ -415,6 +522,7 @@ func sessionClear(_ env, args []string) error {
 func sessionDid(_ env, args []string) error {
 	flags := newFlags()
 	undo := flags.String("undo", "", "")
+	persist := flags.Bool("persist", false, "")
 	pos, err := parse(flags, args, "the device", "what changes")
 	if err != nil {
 		return err
@@ -426,7 +534,14 @@ func sessionDid(_ env, args []string) error {
 	if err != nil {
 		return err
 	}
-	_, _, err = s.Tell(session.Order{Do: "did", Device: pos[0], Args: []string{pos[1], *undo}})
+	action := "did"
+	if *persist {
+		if *undo != "" {
+			return usageError("--persist cannot have --undo")
+		}
+		action = "keep"
+	}
+	_, _, err = s.Tell(session.Order{Do: action, Device: pos[0], Args: []string{pos[1], *undo}})
 	return err
 }
 

@@ -150,8 +150,83 @@ func TestRenewKeepsTheLeaseAndSaysWhenToPause(t *testing.T) {
 	got = object(t, win.OK("renew", "1", "--minutes", "5"))
 	want(t, "a lease never gets shorter", fmt.Sprint(got["lease_until"]), "2026-12-28T12:50:00Z")
 	want(t, "pause_at", fmt.Sprint(got["pause_at"]), "2026-12-28T12:30:00Z")
-	run := show(t, win, "2")["run"].(map[string]any)
-	want(t, "the rest of the batch", fmt.Sprint(run["lease_until"]), "2026-12-28T12:50:00Z")
+	want(t, "overdue", fmt.Sprint(got["pause_due"]), "true")
+	want(t, "released", fmt.Sprint(got["released"]), "[2]")
+	want(t, "unstarted", fmt.Sprint(show(t, win, "2")["state"]), "waiting")
+}
+
+func TestUnbrokenMeasurementReleasesOnlyItsMates(t *testing.T) {
+	t.Parallel()
+	w := devqtest.New(t)
+	m := w.Machine("WIN")
+	prepare(t, w, fields{"minutes": 25, "unbroken": true}, fields{"minutes": 10})
+	want(t, "batch", claim(t, m, "tcl"), "1 2")
+	m.OK("stage", "1", "measurement")
+	queue(t, m, alone("other", 5, nil))
+	w.Now = w.Now.Add(29 * time.Minute)
+	m.OK("renew", "1")
+	want(t, "still reserved", fmt.Sprint(show(t, m, "2")["state"]), "running")
+	w.Now = w.Now.Add(time.Minute)
+	got := object(t, m.OK("renew", "1"))
+	if got["pause_at"] != nil || got["pause_due"] != nil || fmt.Sprint(got["released"]) != "[2]" {
+		t.Fatalf("unbroken renewal: %v", got)
+	}
+	refused(t, m.RunInput(partial, "pause", "1", "--progress", "-"), 1, "unbroken")
+	m.OKInput(measured, "finish", "1", "done", "--result", "-")
+	want(t, "returned to queue", claim(t, m, "tcl"), "2")
+}
+
+func TestFinishRechecksBeforeStartingAnotherRequest(t *testing.T) {
+	t.Parallel()
+	w := devqtest.New(t)
+	m := w.Machine("WIN")
+	prepare(t, w, fields{"minutes": 20}, fields{"minutes": 20})
+	claim(t, m, "tcl")
+	queue(t, m, alone("other", 5, urgency("urgent")))
+	w.Now = w.Now.Add(30 * time.Minute)
+	m.OKInput(measured, "finish", "1", "done", "--result", "-")
+	want(t, "unstarted", fmt.Sprint(show(t, m, "2")["state"]), "waiting")
+	want(t, "rank again", claim(t, m, "tcl"), "3")
+}
+
+func TestSeventyThreeMinuteReservationCheckpointsAndResumes(t *testing.T) {
+	t.Parallel()
+	w := devqtest.New(t)
+	m := w.Machine("WIN")
+	prepare(t, w, fields{"minutes": 90}, fields{"minutes": 35})
+	want(t, "batch", claim(t, m, "tcl"), "1 2")
+	w.Now = w.Now.Add(13 * time.Minute)
+	m.OK("stage", "1", "measurement")
+	w.Now = w.Now.Add(60 * time.Minute)
+	aloneRenewal := object(t, m.OK("renew", "1"))
+	if aloneRenewal["pause_at"] != nil || aloneRenewal["released"] != nil {
+		t.Fatal(aloneRenewal)
+	}
+	want(t, "no contention", fmt.Sprint(show(t, m, "2")["state"]), "running")
+	queue(t, m, alone("other", 5, urgency("urgent")))
+	contains(t, m.OK("renew", "1"), `"pause_due": true`, "12:30:00Z")
+	m.OKInput(partial, "pause", "1", "--progress", "-", "--left", "15")
+	// Two requests reserved for 73 minutes each. Only one measured for an hour.
+	contains(t, m.OK("metrics"), `"reserved_request_seconds": 8760`, `"measurement": 3600`)
+	want(t, "competitor", serve(t, m, "tcl"), "3")
+	contains(t, m.OK("next", "--device", "tcl"), "first_frame_ms", "812", `"left_minutes": 15`)
+}
+
+func TestRenewCannotRequeueAnotherActiveMeasurement(t *testing.T) {
+	t.Parallel()
+	w := devqtest.New(t)
+	m := w.Machine("WIN")
+	prepare(t, w, fields{"minutes": 25, "unbroken": true}, fields{"minutes": 15})
+	claim(t, m, "tcl")
+	m.OK("stage", "1", "measurement")
+	refused(t, m.Run("stage", "2", "readiness"), 1, "request 1", "measurement")
+	queue(t, m, alone("other", 5, nil))
+	w.Now = w.Now.Add(30 * time.Minute)
+	refused(t, m.Run("renew", "2"), 1, "request 1", "measurement")
+	m.OK("guard", "off", "tcl", "--for", "2h")
+	contains(t, m.OK("renew", "1"), `"pause_due": true`, "Owner")
+	m.OKInput(partial, "pause", "1", "--progress", "-")
+	want(t, "human interruption", fmt.Sprint(show(t, m, "1")["state"]), "paused")
 }
 
 func TestTheTCLKeeperRunsATwoDeviceRequest(t *testing.T) {

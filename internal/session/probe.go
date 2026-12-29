@@ -29,6 +29,7 @@ echo '#home'; cmd package resolve-activity --brief -a android.intent.action.MAIN
 echo '#id'; echo serial=$(getprop ro.serialno); echo model=$(getprop ro.product.model)
 echo '#ps'; ps -A -o PID,USER,ARGS
 echo '#net'; NET; ` + visited + `
+echo '#human'; cat ` + folder + `devq.human 2>/dev/null
 echo '#clock'; date +%s.%N; stat -c %Y ` + folder + `devq.closed 2>/dev/null
 echo '#end'`
 
@@ -45,6 +46,7 @@ func (l *link) netScript() string {
 
 // sight is what one look at the device found.
 type sight struct {
+	human       time.Time
 	says        device.Identity
 	wakefulness string
 	input       *time.Duration // since somebody last touched it
@@ -74,7 +76,7 @@ var (
 )
 
 func (l *link) look() (*sight, error) {
-	out, err := l.shell(strings.Replace(probeScript, "NET", l.netScript(), 1))
+	out, err := l.probeShell(strings.Replace(probeScript, "NET", l.netScript(), 1))
 	if err != nil {
 		return nil, err
 	}
@@ -92,14 +94,13 @@ func (l *link) look() (*sight, error) {
 	if _, whole := parts["end"]; !whole {
 		return nil, fmt.Errorf("%s: the answer broke off", l.device.Name)
 	}
-	s := &sight{}
-	for _, line := range parts["id"] {
-		switch key, value, _ := strings.Cut(line, "="); key {
-		case "serial":
-			s.says.Serial = value
-		case "model":
-			s.says.Model = device.ADBModel(value)
+	s := &sight{says: identity(parts["id"])}
+	if lines := parts["human"]; len(lines) > 0 {
+		at, err := strconv.ParseInt(strings.TrimSpace(lines[0]), 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("%s has an unreadable human input time", l.device.Name)
 		}
+		s.human = time.Unix(at, 0)
 	}
 	for _, line := range parts["power"] {
 		if _, value, is := strings.Cut(line, "mWakefulness="); is && s.wakefulness == "" {
@@ -266,7 +267,7 @@ var tvInput = regexp.MustCompile(`(?i)(^|\.)(tv|livetv|wwtv|tvcenter|tvinput|tvp
 var harmless = []string{"android", "com.android.systemui"}
 
 // judge decides, for a session whose tests open these apps, if there is one.
-func (l *link) judge(s *sight, tests []string) Verdict {
+func (l *link) judge(s *sight, tests []string, released, now time.Time) Verdict {
 	v := Verdict{Device: l.device.Name, Says: s.says, Screen: s.wakefulness, Front: s.front}
 	if s.input != nil {
 		minutes := int(*s.input / time.Minute)
@@ -307,9 +308,10 @@ func (l *link) judge(s *sight, tests []string) Verdict {
 	if !slices.Contains([]string{"Awake", "Asleep", "Dozing", "Dreaming"}, s.wakefulness) {
 		unclear(0, "cannot tell whether the screen is on")
 	}
+	// The last touch may be the last test's own. Only an ordinary close
+	// leaves this marker. A physical takeover removes it.
+	ours := s.input != nil && s.closed != nil && *s.input >= *s.closed-2*time.Second
 	if awake {
-		// The last touch may be the last test's own.
-		ours := s.input != nil && s.closed != nil && *s.input >= *s.closed-2*time.Second
 		if s.input == nil {
 			unclear(0, "cannot tell when somebody last touched it")
 		} else if !ours && *s.input < touchCounts {
@@ -332,6 +334,19 @@ func (l *link) judge(s *sight, tests []string) Verdict {
 				counts(appCounts, "%s is in front", name)
 			}
 		}
+	}
+	// A remote key can leave dumpsys power unchanged. Never let a
+	// previously released HDMI session reclaim the device on that evidence.
+	if !s.human.IsZero() && !released.After(s.human) {
+		released = time.Time{}
+		if now.Sub(s.human) < touchCounts {
+			counts(0, "human input on the device")
+		}
+	}
+	if v.InUse && !v.Unclear && !s.call && !released.IsZero() && !released.After(now) && s.input != nil && (ours || *s.input > now.Sub(released)) {
+		v.InUse = false
+		v.Why = []string{"earlier use released for the keeper"}
+		return v
 	}
 	if !v.InUse {
 		v.Why = over
@@ -381,4 +396,17 @@ func silentOutputs(lines []string) bool {
 		lines = lines[3:]
 	}
 	return true
+}
+
+func identity(lines []string) device.Identity {
+	var got device.Identity
+	for _, line := range lines {
+		switch key, value, _ := strings.Cut(line, "="); key {
+		case "serial":
+			got.Serial = value
+		case "model":
+			got.Model = device.ADBModel(value)
+		}
+	}
+	return got
 }

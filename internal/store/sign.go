@@ -19,19 +19,28 @@ const signFile = "sign.json"
 // Sign is what a machine that watches the queue says about itself. That a new
 // one arrives is its sign of life.
 type Sign struct {
-	Machine string            `json:"machine"`
-	At      time.Time         `json:"at"` // by the machine's own clock
-	Standby bool              `json:"standby,omitempty"`
-	Serves  bool              `json:"serves"`          // it wakes its keepers
-	Only    []string          `json:"only,omitempty"`  // those of these devices, on a standby whose primary lives
-	Away    map[string]string `json:"away,omitempty"`  // the devices it cannot reach, and why
-	Stuck   []string          `json:"stuck,omitempty"` // the primary's devices whose keepers do not wake
-	Mute    bool              `json:"mute,omitempty"`  // it cannot tell the Owner anything either
+	Recovery map[string]Incident `json:"recovery,omitempty"`
+	Machine  string              `json:"machine"`
+	At       time.Time           `json:"at"` // by the machine's own clock
+	Standby  bool                `json:"standby,omitempty"`
+	Serves   bool                `json:"serves"`          // it wakes its keepers
+	Only     []string            `json:"only,omitempty"`  // those of these devices, on a standby whose primary lives
+	Away     map[string]string   `json:"away,omitempty"`  // the devices it cannot reach, and why
+	Stuck    []string            `json:"stuck,omitempty"` // the primary's devices whose keepers do not wake
+	Mute     bool                `json:"mute,omitempty"`  // it cannot tell the Owner anything either
 }
 
 // ServesDevice says whether the machine wakes the keeper of that device.
 func (s *Sign) ServesDevice(name string) bool {
 	return s.Serves && !slices.Contains(s.Stuck, name) && (len(s.Only) == 0 || slices.Contains(s.Only, name))
+}
+
+// Incident contains only fixed categories, an opaque ID and watcher times.
+type Incident struct {
+	ID      string    `json:"incident,omitempty"`
+	Failure string    `json:"failure"`
+	Checked time.Time `json:"last_check,omitzero"`
+	Retry   time.Time `json:"next_retry,omitzero"`
 }
 
 var refName = regexp.MustCompile(`^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$`)

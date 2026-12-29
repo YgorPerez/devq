@@ -70,7 +70,7 @@ func (a answer) err() error {
 	case a.Kind == "busy":
 		return &Busy{a.Error}
 	case a.Kind == "offline":
-		return &Offline{a.Error}
+		return &Offline{msg: a.Error}
 	case a.Kind == "in use":
 		return &InUse{*a.Verdict}
 	}
@@ -217,7 +217,7 @@ func Open(plan Plan, hold ...string) (*State, error) {
 }
 
 // Look says whether a person uses the device, while no session has it.
-func Look(name string) (Verdict, error) {
+func Look(name string, released time.Time) (Verdict, error) {
 	var v Verdict
 	d, _ := device.Find(name)
 	err := alone([]string{name}, func() error {
@@ -230,10 +230,20 @@ func Look(name string) (Verdict, error) {
 		if err != nil {
 			return err
 		}
-		v = l.judge(s, nil)
+		now, err := clock.Now()
+		if err != nil {
+			return err
+		}
+		v = l.judge(s, nil, released, now)
 		return nil
 	})
 	return v, err
+}
+
+// Verify checks a read-only diagnostic before the watcher wakes a keeper.
+func (v Verdict) Verify() error {
+	d, _ := device.Find(v.Device)
+	return verify(d, v.Says)
 }
 
 // Held asks the device itself who has it: a session of any machine, or nobody,
@@ -242,12 +252,12 @@ func Look(name string) (Verdict, error) {
 func Held(name, asks string) (by string, err error) {
 	d, _ := device.Find(name)
 	err = alone([]string{name}, func() error {
-		l, err := connect(d, io.Discard)
+		l, err := verifiedLink(d, io.Discard)
 		if err != nil {
 			return err
 		}
 		defer l.stop()
-		if _, err := l.shell(visitScript); err != nil {
+		if _, err := l.probeShell(visitScript); err != nil {
 			return err
 		}
 		k, err := l.lock(asks)
@@ -259,7 +269,9 @@ func Held(name, asks string) (by string, err error) {
 		if err != nil {
 			return err
 		}
-		k.drop()
+		if err := k.drop(time.Time{}); err != nil {
+			return err
+		}
 		return nil
 	})
 	return by, err

@@ -52,26 +52,28 @@ const (
 // nothing in that time, so it neither takes over nor gives up on a keeper that
 // had no chance to speak. No two machines' clocks are compared.
 type watchState struct {
-	Watched  time.Duration        `json:"watched"`
-	Lost     time.Duration        `json:"lost"` // how long the queue has been out of reach
-	Signs    map[string]seenSign  `json:"signs"`
-	Late     map[int]lateLease    `json:"late"`              // by request
-	Keepers  map[string]*woken    `json:"keepers"`           // by device
-	Problems map[problem]*trouble `json:"problems"`          // what the Owner knows or will hear
-	Away     map[string]string    `json:"away"`              // the devices out of reach, and why
-	Refused  *time.Duration       `json:"refused,omitempty"` // since when T3 has taken no message at all
-	Mute     bool                 `json:"mute"`              // nor the last alert
-	Said     store.Sign           `json:"said"`              // this machine's own last sign
-	SaidAt   time.Duration        `json:"said_at"`
+	Recovery map[string]store.Incident `json:"recovery,omitempty"`
+	Watched  time.Duration             `json:"watched"`
+	Lost     time.Duration             `json:"lost"` // how long the queue has been out of reach
+	Signs    map[string]seenSign       `json:"signs"`
+	Late     map[int]lateLease         `json:"late"`              // by request
+	Keepers  map[string]*woken         `json:"keepers"`           // by device
+	Problems map[problem]*trouble      `json:"problems"`          // what the Owner knows or will hear
+	Away     map[string]string         `json:"away"`              // the devices out of reach, and why
+	Refused  *time.Duration            `json:"refused,omitempty"` // since when T3 has taken no message at all
+	Mute     bool                      `json:"mute"`              // nor the last alert
+	Said     store.Sign                `json:"said"`              // this machine's own last sign
+	SaidAt   time.Duration             `json:"said_at"`
 }
 
 // seenSign is the last sign of another machine.
 type seenSign struct {
-	Commit string        `json:"commit"`
-	Since  time.Duration `json:"since"`
-	Behind time.Duration `json:"behind"` // how far its clock is behind ours
-	Stuck  []string      `json:"stuck,omitempty"`
-	Mute   bool          `json:"mute,omitempty"`
+	Recovery map[string]store.Incident `json:"recovery,omitempty"`
+	Commit   string                    `json:"commit"`
+	Since    time.Duration             `json:"since"`
+	Behind   time.Duration             `json:"behind"` // how far its clock is behind ours
+	Stuck    []string                  `json:"stuck,omitempty"`
+	Mute     bool                      `json:"mute,omitempty"`
 }
 
 type lateLease struct {
@@ -98,23 +100,24 @@ type trouble struct {
 
 type watcher struct {
 	env
-	settings *watchSettings
-	here     string
-	devq     string // how a keeper starts it
-	path     string // of the state
-	store    *store.Store
-	now      func() time.Time
-	lap      func() time.Duration
-	log      *watchLog
-	state    watchState
-	passed   time.Time // when the last pass began
-	steady   bool      // the last pass read the queue
-	serves   bool      // some device at least
-	gone     bool      // on a standby: the primary gives no sign of life
-	looks    map[string]looked
-	locks    map[string]looked // what the devices say of their locks
-	sentAt   time.Time
-	sending  chan error // the result of a send that is under way, or nil
+	settings  *watchSettings
+	here      string
+	devq      string // how a keeper starts it
+	path      string // of the state
+	store     *store.Store
+	now       func() time.Time
+	lap       func() time.Duration
+	log       *watchLog
+	state     watchState
+	passed    time.Time                 // when the last pass began
+	steady    bool                      // the last pass read the queue
+	serves    bool                      // some device at least
+	gone      bool                      // on a standby: the primary gives no sign of life
+	inherited map[string]store.Incident // only on the first pass after takeover
+	looks     map[string]looked
+	locks     map[string]looked // what the devices say of their locks
+	sentAt    time.Time
+	sending   chan error // the result of a send that is under way, or nil
 
 	releasing  chan error // the same of a devq release
 	releasedAt time.Time  // when the last one that failed began
@@ -228,8 +231,24 @@ func (w *watcher) load() error {
 	if s.Problems == nil {
 		s.Problems = map[problem]*trouble{}
 	}
+	if s.Recovery == nil {
+		s.Recovery = map[string]store.Incident{}
+	}
 	if s.Away == nil {
 		s.Away = map[string]string{}
+	}
+	// Older watchers saved raw adb output. Keep retry and alert timers,
+	// but never replay that text, even when logging a resolved problem.
+	for name := range s.Away {
+		if _, classified := s.Recovery[name]; !classified {
+			s.Away[name] = "connection failed before the last restart"
+		}
+	}
+	for key, problem := range s.Problems {
+		if key.is(outOfReach) || key.is(blindLook) {
+			_, name, _ := strings.Cut(string(key), " ")
+			problem.Text = "The watcher could not check " + name + " before restart. Check its connection and debugging permissions."
+		}
 	}
 	return nil
 }
@@ -326,6 +345,7 @@ func (w *watcher) readSigns(o *opened, steady bool) {
 				w.log.printf("%v", err)
 			} else if sign != nil {
 				seen.Stuck, seen.Mute = sign.Stuck, sign.Mute
+				seen.Recovery = sign.Recovery
 				if steady && known { // it was given since the last pass
 					seen.Behind = o.now.Sub(sign.At)
 				}
@@ -342,6 +362,7 @@ func (w *watcher) serve(o *opened, q *store.Queue, steady bool) {
 	}
 	if w.serves = len(w.served()) > 0; !w.serves {
 		clear(w.state.Away)
+		clear(w.state.Recovery)
 	}
 	for name := range w.settings.Keepers {
 		if !w.servesDevice(name) {
@@ -376,6 +397,12 @@ func (w *watcher) standBy() {
 	last := w.state.Signs[name]
 	silent := w.state.Watched - last.Since
 	w.gone = silent >= takeoverAfter
+	// Carry the incident across takeover, but probe our own routes immediately.
+	// The primary's retry deadline is on another machine's clock.
+	w.inherited = nil
+	if w.gone && (!w.state.Said.Serves || len(w.state.Said.Only) > 0) {
+		w.inherited = last.Recovery
+	}
 	before, now := "nothing", "nothing"
 	if w.state.Said.Serves {
 		before = "every device"
@@ -443,12 +470,12 @@ func (w *watcher) stuck() []string {
 // say leaves this machine's sign when it is due or says something new.
 func (w *watcher) say(o *opened) error {
 	sign := store.Sign{Machine: w.here, At: w.now(), Standby: !w.primary(), Serves: w.serves,
-		Away: maps.Clone(w.state.Away), Stuck: w.stuck(), Mute: w.primary() && w.state.Mute}
+		Recovery: maps.Clone(w.state.Recovery), Away: maps.Clone(w.state.Away), Stuck: w.stuck(), Mute: w.primary() && w.state.Mute}
 	if !w.primary() && !w.gone {
 		sign.Only = w.served()
 	}
 	said := w.state.Said
-	news := sign.Serves != said.Serves || sign.Mute != said.Mute || !maps.Equal(sign.Away, said.Away) ||
+	news := !maps.Equal(sign.Recovery, said.Recovery) || sign.Serves != said.Serves || sign.Mute != said.Mute || !maps.Equal(sign.Away, said.Away) ||
 		!slices.Equal(sign.Only, said.Only) || !slices.Equal(sign.Stuck, said.Stuck)
 	due := w.serves && w.state.Watched-w.state.SaidAt >= signEvery
 	if !news && !due {
@@ -584,6 +611,9 @@ func (w *watcher) sendResults() {
 		w.sending = nil
 		var exit exitError
 		if err == nil || errors.As(err, &exit) && exit.code == exitNothing {
+			if err != nil {
+				w.log.printf("send: %v", err)
+			}
 			w.solved(sendFails) // or the other machine is offline, which is no fault
 			break
 		}

@@ -62,7 +62,9 @@ devq doctor --rebuild   # replaces a damaged local copy of the queue
 devq uninstall          # refuses while a session is open or a release runs; keeps results and adb-keys, and names them
 ```
 
-`doctor` changes nothing, sends nothing and shows no thread. It also asks T3 whether each keeper's thread runs on `claude-opus-5-6` with effort `medium`. Run it from an agent of each T3 server on the machine, because each has its own PATH.
+`doctor` changes nothing, sends no messages and shows no thread IDs. Compare the installed build, role and adb guard coverage on each machine. A requester needs no watcher. On a primary or standby, check that T3 can wake each keeper in a fresh session. The reported model and effort may differ across keepers. On Windows the scheduled task must start hidden with `conhost --headless`.
+
+The standby reports whether it is waiting or serving. A serving watcher reports its last sign of life. For running requests held here, the doctor shows the lease deadline and the last renewal that extended it, in UTC. A new claim has no known renewal. If the local queue is behind, wait for the next watcher pass and check again. Run the doctor from an agent of each T3 server on the machine, because each has its own PATH.
 
 ## Use
 
@@ -89,7 +91,7 @@ devq cancel 7                # unless it is running
 }
 ```
 
-`apps` lists the packages the test opens, such as `["com.example.app"]`: any other app in front spoils the run. With `"quiet": true` nothing looks at the device during the run.
+`apps` lists the packages the test opens, such as `["com.example.app"]`: any other app in front spoils the run. With `"quiet": true` only the physical input monitor stays active during the run.
 
 `build` may be `{"page": "https://..."}` or `{"installed": true}` instead, and `script` may replace `steps`. Optional: `second_device`, `unbroken`, `urgency` (`owner`, `urgent` or `normal`) with `urgency_reason`, `follows`, and `release_commit` with `release_lock` and `release_notes`.
 
@@ -105,6 +107,24 @@ devq fetch 7                                               # the result's record
 `fetch` waits two minutes for the files (`--limit`), then names those still missing and the machine that has each. Run it again after that, on any of the owner's machines. It takes only its own files out of Tailscale's inbox or the Downloads folder.
 
 ### Keepers
+
+### Waits and measurements
+
+`devq wait 7 8` polls once per interval for all IDs, waits through publication and prints a JSON array in argument order. Duplicate IDs count once. One distinct ID keeps the original object output. The first nonzero outcome in that order sets the exit code. A limit reached with work outstanding returns 13. Shared and streaming waits retry initial and subsequent outages for up to 30 minutes per outage. A plain single wait still returns 3 on initial failure.
+
+`devq history 7 8` prints a JSON array of retained transitions. `devq wait 7 8 --events` streams one JSON object per line through settlement. Both accept `--after <cursor>` to resume after the last processed event for the same IDs. Save the cursor only after processing each record. On an expired or unknown cursor, read the 30-day history again and check `devq show` for durable results. Older clients may leave gaps in history.
+
+`--notify <requester-thread>` enables streaming and T3 notices on a machine with watcher settings. Use one requester per set of IDs. The waiter sends actionable changes to that requester first and escalates unverified restoration and failed publication to the Owner. Start before release and restart the waiter with the same flag if interrupted. The queue holds opaque receipts by transition and role. A definite refusal can be retried. If a send loses its acknowledgement, check T3 and use history to reconcile the pending notice. Automatic delivery stops at that notice to avoid repeating it.
+
+Keepers can use `devq next --device tcl --retry <pause-cursor>` to claim only if the first scheduled request still has the same pause and its saved progress names a nonempty `next` step. The normal lease, batch and machine rules apply. The keeper verifies completed work and resumes at that step. This command never runs a script or publishes.
+
+`devq explain 7` prints the current stage, reason, request age in seconds, last evidence timestamp, responsible role, next step and uncertainty. The same fields appear under `wait` in `show` and `list --json`. `devq show 7 --raw` omits the computed fields for consumers of the stored request format. Age runs from submission to completion or current time while pending. A forecast can change as work arrives.
+
+`devq metrics` reports per-target counts and nearest-rank p50 and p90 seconds from submission to the first observed claim and measurement. Each distribution gives its sample size and uses null when empty. Open requests count separately, including older work. Missing measurements count closed requests without a retained measurement. A failed test and a returned request have separate counts. Pools move to the assigned hardware on claim. Paired targets use both names. Stage and reason totals count request-seconds between observed transitions, including ongoing stages. Concurrent requests can overlap. Older clients may leave gaps. See `devq help keeper` for stage reporting.
+
+`reserved_request_seconds` counts each claimed request until release, pause or completion, including unstarted batch members. Compare it with `stage_seconds.measurement`, which counts only intervals the keeper marked as measurement. Two requests reserved together for 73 minutes contribute 8,760 request-seconds, even if only one measured for 3,600 seconds.
+
+`devq metrics --events` includes operational codes and opaque request IDs. The active window excludes events at least 30 days old. Queue writes prune the separate metrics file. Existing Git history and operational requests remain intact. Keep the queue repository private.
 
 A keeper works like this:
 
@@ -123,6 +143,8 @@ devq send                                   # sends again what could not be sent
 `finish` closes the request even when the requester's machine is offline. The watcher then runs `devq send` until the files are delivered. The files of a paused block wait on the machine that ran it, and go out when the request closes. `devq clean` deletes files on GitHub that an interrupted command left.
 
 ### The session
+
+The watcher checks the configured hardware identity before waking a keeper. A session checks it again before locking the device. Where no serial is configured, only the model can be checked.
 
 A keeper reaches its device only inside a session:
 
@@ -152,7 +174,7 @@ What the watch costs the device:
 | --- | --- |
 | `begin`, `end`, `open`, `close` | six `dumpsys` and one `ps`, outside the run |
 | a normal run | one `logcat` that wakes for the lines of the events log, and one `grep` of `/proc/net/tcp` every 10 seconds |
-| a quiet run | nothing; `end` reads from the events log which apps came to the front, so only a client or a mirror that came and went is missed |
+| a quiet run | physical input monitoring only, `end` reads from the events log which apps came to the front, so only a client or a mirror that came and went is missed |
 | always | one short line over the network every 5 seconds and its answer, which keep the lock |
 
 These costs are not measured yet. Use a quiet run where a few milliseconds matter.
@@ -187,7 +209,8 @@ It looks at the queue every 30 seconds and wakes a keeper, a T3 thread with a fr
 - **A keeper that cannot be woken** moves its device alone. When T3 on the primary has refused its wakes for 10 minutes while work waits, or it was woken twice for nothing, the primary's sign names the device and the standby serves it. The primary keeps trying: with every look when T3 refused, once an hour when the keeper was silent. The device returns when a wake is accepted, or when the silent keeper finishes a block. If the primary cannot send the alert either, the standby does.
 - **Too late.** When another machine took a request over, `finish` and `pause` of the first keeper are refused, and what it handed in is kept for a week in the folder `refused/<id>`, which the message names.
 - **Time.** Only time between two successful looks at the queue counts, by this machine's own stopwatch. Sleep, a restart or a lost network count for nothing. A lease given by another machine is read with that machine's clock, as its last sign showed it.
-- **Out of reach.** A request that needs a device this machine cannot reach is skipped without a pass, and `list` says so. The device is tried again every 5 minutes.
+- **Out of reach.** A request that needs a device this machine cannot reach is skipped without a pass, and `list` says so. The watcher retries after 1, 2, 4 and then 5 minutes while work waits. It saves the deadline and one incident per device across restarts. A standby taking over checks its own routes and verifies the device lock before waking a keeper.
+- **Connection evidence.** `explain`, `show` and `list --json` report `incident`, `failure`, `last_check` and `next_retry` from the serving watcher's latest sign. A connection failure can be `route`, `authorization`, `identity`, `service` or `stale_client`. An expired lease reports `lease`. Check the configured serial and model on an identity failure. A successful reconnect alone cannot confirm restoration.
 - **The guard.** Each pass looks at the guarded adb files. After an SDK update it puts the guard back, with the new program behind it, and logs it.
 - **The Owner's turn.** While `devq guard off` holds a device, no keeper is woken for it and nobody who waits counts as passed over.
 - **Alerts** go to `owner_thread`, once per problem: a keeper that failed twice, a thread that refuses messages for 10 minutes, T3 on the primary taking no message at all (from the standby), a needed device out of reach for 30 minutes (primary only), a device that the watcher cannot look at for 30 minutes, a guard that cannot be put back for 5 minutes, results that cannot be sent for an hour, `devq release` failing for an hour, a release that no machine took for 2 hours (primary only), a request nobody can read (primary only), and a queue out of reach for 2 hours (primary only).
@@ -209,7 +232,7 @@ Its watcher runs `devq release`, a process of its own, for what waits:
 
 - **Checks.** The commit must be on `master` of the checkout's origin, and the release lock must belong to `release_lock`. The requester takes the lock before the version goes up on `master`, because the release command gives it to nobody afterwards. If a check says no, the release is refused. If a check cannot be made, the release waits and is tried again every 5 minutes.
 - **Once.** The queue notes the start before `publish <commit> <lock>` runs, and nothing starts it again. If the process died, the next one asks the command's `status` what is published.
-- **The Owner** gets a message about each release that was published, refused or stopped halfway, with what is in `teste` and in `estavel` and who still holds the lock. They also hear of one that no machine took for 2 hours.
+- **Release notices** go through the subscribed waiter when present. Legacy requests keep the direct Owner message. The Owner also hears of a release no machine took for 2 hours.
 - **Its output** stays on the machine, in `release-<id>.log` beside `watch.json`. The queue gets only fixed texts and version codes.
 - **The lock** stays held when a release was refused or failed, or when the request closed without one. Fix the cause on `master` under the same version, and submit again with the same `release_lock`. To give up, take the version back on `master` first and then unlock.
 
@@ -223,7 +246,7 @@ Name `node` itself in `command`, since `devq` can end only the program it starte
 4. Within the same urgency, a paused request and an unbroken run over 30 minutes let the others go first.
 5. Arrival.
 
-- **Batch:** requests with the same build, setup and devices join the first one. While others wait, the batch must fit in 30 minutes.
+- **Batch:** requests with the same build, setup and devices join the first one. While others wait, the batch must fit in 30 minutes. Renew the current ID at 30 minutes from claim and at safe boundaries thereafter. If competition arrives even after the deadline, `renew` and `finish` put unstarted members back. Check `released` on renewal and skip those IDs. With `pause_due`, checkpoint at the next safe boundary before starting another run. Human use always takes priority, even during an unbroken measurement.
 - **Passed over:** a block started on one of the request's devices without it, and held a request that arrived later or ranks behind it. It counts once per block.
 - **Two devices:** both are claimed in one write, by the TCL's keeper if the TCL takes part, otherwise by the first device's. After two passes, a free device is held until the other one is free too.
 

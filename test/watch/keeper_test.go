@@ -339,6 +339,10 @@ func TestResultsAreSentWhenTheRequesterIsBack(t *testing.T) {
 	win.OKInput(measured, "finish", id, "done", "--result", "-", "--send", log)
 	w.Passes(68 * time.Minute)
 	want(t, "files before", len(note.Waiting()), 0)
+	contains(t, watcher.Said(), "Online=false", "devq send "+id)
+	if strings.Contains(watcher.Said(), note.Name) {
+		t.Error("offline log exposed the destination")
+	}
 	back()
 	w.Passes(6 * time.Minute)
 	devqtest.Until(t, "the file arrives", func() bool { return len(note.Waiting()) == 1 })

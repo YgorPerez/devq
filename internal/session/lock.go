@@ -47,13 +47,23 @@ undo() {
   bye= began=
   while IFS= read -r -t 15 x; do
     case $x in
-    ping) echo PONG ;;
+    monitor)
+      command -v getevent >/dev/null || { echo NOINPUT; continue; }
+      getevent -ql </dev/null 8>&- 9>&- &
+      monitor=$!
+      echo OK ;;
+    ping)
+      if [ "$monitor" ] && ! kill -0 "$monitor" 2>/dev/null; then echo NOINPUT; else echo PONG; fi ;;
+    yield\ *) echo "${x#yield }" >devq.human || { echo FAILED; break; }
+      [ -z "$began" ] || rm -f devq.undo
+      bye=1; began=; rm -f devq.closed; echo OK; break ;;
     leftover) said=OK; [ -f devq.undo ] && said=LEFT; undo; began=1; echo $said ;;
     undo\ *) { echo "${x#undo }"; cat devq.undo 2>/dev/null || :; } >devq.new && mv devq.new devq.undo && echo OK ;;
     bye) bye=1; break ;;
     *) break ;;
     esac
   done
+  [ -z "$monitor" ] || kill "$monitor" 2>/dev/null
   rm -f devq.owner
   if [ "$began" ]; then
     [ "$bye" ] && rm -f devq.undo || undo
@@ -79,9 +89,10 @@ const (
 // lock is the hold on one device.
 type lock struct {
 	*dialogue
-	said chan string  // the answers, without those to pings
-	last atomic.Int64 // when the device last said something, in Unix milliseconds
-	busy atomic.Bool  // it works on an order and answers nothing else
+	human chan struct{}
+	said  chan string  // the answers, without those to pings
+	last  atomic.Int64 // when the device last said something, in Unix milliseconds
+	busy  atomic.Bool  // it works on an order and answers nothing else
 }
 
 // listen passes on what the device says, until the lock ends.
@@ -89,6 +100,25 @@ func (l *lock) listen() {
 	defer close(l.said)
 	for line := range l.lines {
 		l.last.Store(time.Now().UnixMilli())
+		// Android shell input is injected above the kernel event devices.
+		// Never log keys, coordinates or the raw event stream.
+		if strings.HasPrefix(line, "/dev/input/") {
+			fields := strings.Fields(line)
+			if len(fields) >= 4 && ((fields[1] == "EV_KEY" && fields[3] == "DOWN") ||
+				(fields[1] == "EV_ABS" && fields[2] == "ABS_MT_TRACKING_ID" && fields[3] != "ffffffff") ||
+				(fields[1] == "EV_REL" && strings.HasPrefix(fields[2], "REL_"))) {
+				select {
+				case <-l.human:
+				default:
+					close(l.human)
+				}
+			}
+			continue
+		}
+		if line == "NOINPUT" {
+			l.cmd.Process.Kill()
+			continue
+		}
 		if line != "PONG" {
 			l.said <- line
 		}
@@ -112,8 +142,14 @@ func (l *lock) ping() {
 }
 
 // drop says goodbye and waits until the device let go.
-func (l *lock) drop() {
-	l.say("bye") // when it fails the lock has ended
+func (l *lock) drop(now time.Time) error {
+	var err error
+	select {
+	case <-l.human:
+		err = l.order(fmt.Sprintf("yield %d", now.Unix()), 5*time.Second)
+	default:
+		l.say("bye")
+	} // when it fails the lock has ended
 	l.in.Close()
 	select {
 	case <-l.ended:
@@ -121,6 +157,7 @@ func (l *lock) drop() {
 		l.cmd.Process.Kill()
 		<-l.ended
 	}
+	return err
 }
 
 func (l *link) lock(owner string) (*lock, error) {
@@ -139,7 +176,7 @@ func (l *link) lock(owner string) (*lock, error) {
 		said, err = d.answer(20 * time.Second)
 	}
 	if err == nil && said == "LOCKED" {
-		k := &lock{dialogue: d, said: make(chan string, 8)}
+		k := &lock{dialogue: d, human: make(chan struct{}), said: make(chan string, 8)}
 		k.last.Store(time.Now().UnixMilli())
 		go k.listen()
 		go k.ping()

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"os/user"
 	"path/filepath"
 	"strings"
@@ -109,8 +108,31 @@ func Check() error {
 	if err != nil {
 		return fmt.Errorf("%w (%w)", ErrMissing, err)
 	}
+	if strings.HasPrefix(out, "\xff\xfe") || strings.HasPrefix(out, "<\x00") {
+		var units []uint16
+		for i := 0; i+1 < len(out); i += 2 {
+			units = append(units, uint16(out[i])|uint16(out[i+1])<<8)
+		}
+		out = string(utf16.Decode(units))
+	}
 	if strings.Contains(out, "<Enabled>false</Enabled>") {
 		return fmt.Errorf("the task %s is turned off", Name)
+	}
+	// schtasks may retain the UTF-16 declaration even on decoded output.
+	var scheduled struct {
+		Hidden bool                                  `xml:"Settings>Hidden"`
+		Exec   []struct{ Command, Arguments string } `xml:"Actions>Exec"`
+	}
+	if _, body, found := strings.Cut(out, "?>"); found {
+		out = body
+	}
+	if err := xml.Unmarshal([]byte(out), &scheduled); err != nil {
+		return fmt.Errorf("cannot check hidden startup of %s: %w", Name, err)
+	}
+	if !scheduled.Hidden || len(scheduled.Exec) != 1 ||
+		!strings.EqualFold(filepath.Base(scheduled.Exec[0].Command), "conhost.exe") ||
+		!strings.HasPrefix(scheduled.Exec[0].Arguments, "--headless ") {
+		return fmt.Errorf("the task %s lacks hidden startup with conhost --headless", Name)
 	}
 	return nil
 }
@@ -122,19 +144,44 @@ func Remove() (was bool, err error) {
 		return false, err
 	}
 	path := filepath.Join(home, taskFile)
-	// The exit code of a missing task is that of any failure, so its file tells.
 	_, err = os.Stat(path)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return false, err
+	}
 	was = err == nil
-	if _, err := run("schtasks", "/query", "/tn", Name); err == nil {
+	present, err := taskPresent()
+	if err != nil {
+		return was, err
+	}
+	if present {
 		was = true
 		if _, err := run("schtasks", "/delete", "/tn", Name, "/f"); err != nil {
 			return true, err
 		}
-	} else if errors.Is(err, exec.ErrNotFound) {
-		return was, err // there is no schtasks
 	}
 	if err := os.Remove(path); !errors.Is(err, fs.ErrNotExist) {
 		return was, err
 	}
 	return was, nil
+}
+
+// A missing task and a failed query have the same exit code. Confirm absence
+// against the task list before discarding the files needed for a retry.
+func taskPresent() (bool, error) {
+	_, err := run("schtasks", "/query", "/tn", Name)
+	if err == nil {
+		return true, nil
+	}
+	// A partial listing can contain unrelated task names. Keep it out of errors.
+	list, listErr := runCommand(false, "schtasks", "/query", "/fo", "csv", "/nh")
+	if listErr != nil {
+		return false, errors.Join(err, listErr)
+	}
+	for line := range strings.SplitSeq(list, "\n") {
+		name, _, _ := strings.Cut(line, ",")
+		if strings.EqualFold(strings.Trim(name, `"`), `\`+Name) {
+			return true, nil
+		}
+	}
+	return false, nil
 }

@@ -167,7 +167,7 @@ func (q *queue) ownersDevice(r *request.Request) (why string, is bool) {
 }
 
 // awayNow says which devices the machine that serves each of them cannot reach.
-func (o *opened) awayNow() map[string]string {
+func (o *opened) awayNow(incidents map[string]store.Incident) map[string]string {
 	var serving []*store.Sign // the primary first
 	for _, name := range slices.Sorted(maps.Keys(o.store.Signs())) {
 		sign, err := o.store.Sign(name)
@@ -190,6 +190,9 @@ func (o *opened) awayNow() map[string]string {
 			continue
 		}
 		if why, is := serving[i].Away[d]; is {
+			if incident, ok := serving[i].Recovery[d]; ok {
+				incidents[d] = incident
+			}
 			away[d] = fmt.Sprintf("%s says: %s", serving[i].Machine, strings.Join(strings.Fields(why), " "))
 		}
 	}

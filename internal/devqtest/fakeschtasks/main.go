@@ -29,6 +29,14 @@ func main() {
 	fakeservice.Log()
 	kept := fakeservice.Folder() + ".xml"
 	args := os.Args[1:]
+	if strings.Join(args, " ") == "/query /fo csv /nh" {
+		if _, err := os.Stat(kept); err == nil {
+			fmt.Println(`"\devq-watch","N/A","Ready"`)
+		} else if !os.IsNotExist(err) {
+			fakeservice.Fail(err)
+		}
+		return
+	}
 	if len(args) < 3 || args[1] != "/tn" || args[2] != "devq-watch" {
 		fakeservice.Fail(fmt.Errorf("fakeschtasks does not know %q", args))
 	}
@@ -44,6 +52,9 @@ func main() {
 			fakeservice.Fail(err)
 		}
 	case call == "/query":
+		if why := os.Getenv("FAKE_SCHTASKS_QUERY_FAILS"); why != "" {
+			fakeservice.Fail(errors.New(why))
+		}
 	case call == "/query /xml":
 		fmt.Println(string(data))
 	case call == "/delete /f":

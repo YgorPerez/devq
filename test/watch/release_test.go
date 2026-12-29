@@ -242,3 +242,25 @@ func TestTheOwnerHearsOfAReleaseThatNobodyMakes(t *testing.T) {
 	contains(t, win.Alerts()[0], "request "+id, "devq watch")
 	refused(t, win.Run("release"), 1, "makes no releases")
 }
+
+func TestSubscribedRelease(t *testing.T) {
+	t.Parallel()
+	_, win, laptop, app := releasing(t, holder)
+	app.Mark("stop-at-teste")
+	id := candidate(t, win, app.Master)
+	args := []string{"wait", id, "--notify", "requester", "--limit", "1ms"}
+	refused(t, win.Run(args...), 13, "running")
+	pass(win, id)
+	laptop.OK("release")
+	want(t, "premature owner alerts", len(laptop.Alerts()), 0)
+	for range 2 {
+		refused(t, win.Run(args...), 14, "release failed")
+		laptop.OK("release")
+	}
+	want(t, "publication attempts", len(app.Published()), 1)
+	got := win.Messages()
+	if len(got) != 2 || got[0].Thread != "requester" || len(win.Alerts()) != 1 {
+		t.Fatal(got)
+	}
+	contains(t, got[0].Message, "release failed", "devq show")
+}

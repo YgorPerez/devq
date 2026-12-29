@@ -270,8 +270,8 @@ func (o *opened) sendLocked(r *request.Request, ours []request.File, dir string)
 		return nil
 	}
 	failed := func(err error) error {
-		return fmt.Errorf("%d of %d files of request %d were not sent to %s and stay here, repeat with devq send %d: %w",
-			len(left), len(ours), r.ID, d.Machine, r.ID, err)
+		return fmt.Errorf("%d of %d files of request %d stay here, retry with devq send %d: %w",
+			len(left), len(ours), r.ID, r.ID, err)
 	}
 	to, err := taildrop.Find(d.Machine)
 	if err != nil {
@@ -363,12 +363,23 @@ func fetch(e env, args []string) error {
 		}
 	}
 	if r.Delivery == nil || r.Delivery.DeliveredAt == nil || !strings.EqualFold(r.Delivery.Machine, here) {
-		err := o.change(fmt.Sprintf("Files of request %d are delivered", id), func(q *queue) error {
+		// Fetch may have waited for the sender. Date the receipt only after
+		// all files have arrived and passed verification.
+		o.now, err = clock.Now()
+		if err != nil {
+			return err
+		}
+		err = o.change(fmt.Sprintf("Files of request %d are delivered", id), func(q *queue) error {
 			r, err := q.Get(id)
 			if err != nil {
 				return err
 			}
-			r.Delivery = &request.Delivery{Machine: here, AskedAt: q.now, DeliveredAt: &q.now}
+			if r.Delivery == nil || !strings.EqualFold(r.Delivery.Machine, here) {
+				r.Delivery = &request.Delivery{Machine: here, AskedAt: q.now}
+			}
+			if r.Delivery.DeliveredAt == nil {
+				r.Delivery.DeliveredAt = &q.now
+			}
 			return nil
 		})
 		if err != nil {

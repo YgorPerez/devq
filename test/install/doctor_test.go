@@ -33,6 +33,24 @@ func (p *pc) finds(fix string, texts ...string) {
 	}
 }
 
+func TestDoctorReportsLocalLeaseRenewalAndExpiry(t *testing.T) {
+	t.Parallel()
+	w := devqtest.New(t)
+	w.Device("tcl")
+	win := withADB(t, w, "WIN")
+	win.primary()
+	win.Asleep()
+	id := queue(t, w.Machine("note"))
+	win.devq("next", "--device", "tcl")
+	says(t, win.examine(), 0, "request "+id, "last renewal: unknown")
+	env := win.Env
+	win.Env = append(slices.Clone(env), "DEVQ_NOW=2026-12-28T12:02:00Z")
+	win.devq("renew", id, "--minutes", "30")
+	says(t, win.examine(), 0, "last renewal: 2026-12-28T12:02:00Z", "lease until 2026-12-28T12:32:00Z")
+	win.Env = append(slices.Clone(env), "DEVQ_NOW=2026-12-28T12:33:00Z")
+	win.finds("watch.log", "expired lease", "last renewal: 2026-12-28T12:02:00Z")
+}
+
 func TestDoctorChangesNothingAndLeavesDevicesAlone(t *testing.T) {
 	t.Parallel()
 	w := devqtest.New(t)
@@ -103,7 +121,7 @@ func TestDoctorNamesWhatIsWrongWithTheWatcher(t *testing.T) {
 	restore()
 
 	restore = win.ThreadRuns(win.Thread("tcl"), `{"model":"claude-sonnet-5-6","options":[{"id":"effort","value":"high"}]}`)
-	win.finds("choose claude-opus-5-6 with effort medium", "the keeper of tcl runs on claude-sonnet-5-6 with effort high")
+	says(t, win.examine(), 0, "the keeper of tcl runs on claude-sonnet-5-6 with effort high", "policy: fresh sessions")
 	restore()
 	restore = win.ThreadRuns(win.Thread("tcl"), "{}")
 	win.finds("look in T3 Code", "the model of the keeper of tcl could not be checked")
@@ -146,14 +164,24 @@ func TestDoctorNamesWhatIsWrongWithTheMachine(t *testing.T) {
 
 	// An SDK update puts the original back.
 	w.PutADB(win.adb, "2")
-	win.finds("install", "NOT GUARDED")
+	win.finds("install", "NOT GUARDED", "guard coverage: 0/1")
 	win.devq("install")
-	win.healthy()
+	says(t, win.examine(), 0, "guard coverage: 1/1", "installed build SHA-256", "installed as primary")
 
 	// The task or service is gone.
 	service := filepath.Join(win.User(), "systemd", "user", "devq-watch.service")
 	if runtime.GOOS == "windows" {
 		service = win.Home() + "-service.log.xml"
+		task := strings.Replace(bytesOf(t, service), "--headless ", "", 1)
+		// The scheduler may return the original UTF-16 XML verbatim.
+		if err := os.WriteFile(service, []byte(bytesOf(t, filepath.Join(win.Home(), "devq-watch.xml"))), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		win.healthy()
+		if err := os.WriteFile(service, []byte(task), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		win.finds("install", "hidden startup")
 	}
 	if err := os.Remove(service); err != nil {
 		t.Fatal(err)

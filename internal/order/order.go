@@ -125,6 +125,20 @@ const (
 	held            // it waits for its other device, and nobody may pass it
 )
 
+// Holds describes protected pairs that keep one free device while waiting
+// for the other. An unbound pool cannot reserve a particular device.
+func Holds(requests []*request.Request, away map[string]string) map[int]string {
+	fixed := slices.DeleteFunc(Within(requests, away), func(r *request.Request) bool { return r.Pool() != nil })
+	places := assign(fixed)
+	out := map[int]string{}
+	for name, p := range places {
+		if p.use == held {
+			out[p.by.ID] = fmt.Sprintf("%s held: %v", name, whyBlocked(p.by, places))
+		}
+	}
+	return out
+}
+
 // assign gives each device to a request, going down the ranking. A request
 // takes all its devices or none. One that was interrupted or passed over twice also
 // keeps the free one while the other is in use. Every keeper goes down the same ranking,
@@ -263,7 +277,7 @@ func last(r *request.Request) int {
 }
 
 func joins(r, chosen *request.Request) bool {
-	return r.Interrupted == chosen.Interrupted && r.Build == chosen.Build && r.Setup == chosen.Setup && sameDevices(r, chosen)
+	return r.Requirements == nil && chosen.Requirements == nil && r.Interrupted == chosen.Interrupted && r.Build == chosen.Build && r.Setup == chosen.Setup && sameDevices(r, chosen)
 }
 
 func sameDevices(a, b *request.Request) bool {
@@ -290,10 +304,9 @@ func (b *Batch) Claim(by request.Holder, now time.Time) error {
 	return nil
 }
 
-// PauseAt is when a running request must pause because others wait. There is no
-// such time for an unbroken run, nor while nobody waits.
-func PauseAt(requests []*request.Request, r *request.Request) (time.Time, bool) {
-	if r.Unbroken || !slices.ContainsFunc(requests, func(o *request.Request) bool { return o.Open() && shareDevice(o, r) }) {
+// ReassessAt applies to the whole reservation, even during an unbroken run.
+func ReassessAt(requests []*request.Request, r *request.Request) (time.Time, bool) {
+	if !slices.ContainsFunc(requests, func(o *request.Request) bool { return o.Open() && shareDevice(o, r) }) {
 		return time.Time{}, false
 	}
 	return r.Run.StartedAt.Add(blockMinutes * time.Minute), true

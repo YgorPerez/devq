@@ -13,12 +13,14 @@ import (
 	"runtime/debug"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/YgorPerez/devq/internal/autostart"
 	"github.com/YgorPerez/devq/internal/clock"
 	"github.com/YgorPerez/devq/internal/device"
 	"github.com/YgorPerez/devq/internal/dirs"
 	"github.com/YgorPerez/devq/internal/guard"
+	"github.com/YgorPerez/devq/internal/request"
 	"github.com/YgorPerez/devq/internal/store"
 	"github.com/YgorPerez/devq/internal/taildrop"
 	"github.com/YgorPerez/devq/internal/userpath"
@@ -120,6 +122,9 @@ func (c *checkup) program() {
 	}
 	mine, err := hashOf(self)
 	installed, otherErr := hashOf(c.machine.Program)
+	if otherErr == nil {
+		c.ok("installed build SHA-256 %s, role: %s", installed, c.machine.Role)
+	}
 	switch {
 	case err != nil:
 		c.bad("run the installed devq", "this program cannot be read: %v", err)
@@ -193,12 +198,50 @@ func (c *checkup) queue(rebuild bool) *store.Store {
 	if damage != nil {
 		c.bad(c.devq+" doctor --rebuild", "%v", damage)
 	}
-	if err := s.Reach(); err != nil {
+	head, err := s.Reach()
+	if err != nil {
 		c.bad("check the network, and sign the queue's account in with gh auth login", "%v", err)
 		return nil
 	}
 	c.ok("the queue answers, and the login of its account works")
+	if c.keepers() {
+		c.leases(s, head)
+	}
 	return s
+}
+
+func (c *checkup) leases(s *store.Store, head string) {
+	q, err := s.Snapshot(head)
+	if err != nil {
+		c.bad("check the queue with devq list", "cannot inspect leases: %v", err)
+		return
+	}
+	if q == nil {
+		c.ok("leases unknown: the local copy has not caught up with the queue")
+		return
+	}
+	now, err := clock.Now()
+	if err != nil {
+		c.bad("check the clock", "%v", err)
+		return
+	}
+	for _, r := range q.Requests {
+		if r.State != request.Running || r.Run == nil || !strings.EqualFold(r.Run.Machine, c.here) {
+			continue
+		}
+		last := "unknown"
+		if at, err := s.LastRenewal(r.ID); err != nil {
+			c.bad("check the local queue history", "cannot read renewal of request %d: %v", r.ID, err)
+		} else if !at.IsZero() {
+			last = at.UTC().Format(time.RFC3339)
+		}
+		line := fmt.Sprintf("request %d on %s, lease until %s, last renewal: %s", r.ID, r.KeeperDevice(), r.Run.LeaseUntil.UTC().Format(time.RFC3339), last)
+		if !now.Before(r.Run.LeaseUntil) {
+			c.bad("check keeper recovery in "+filepath.Join(c.home, "watch.log"), "expired lease: %s", line)
+		} else {
+			c.ok("%s", line)
+		}
+	}
 }
 
 func (c *checkup) guards() {
@@ -216,20 +259,24 @@ func (c *checkup) guards() {
 			paths = append(paths, path)
 		}
 	}
-	guarded := false
+	guarded, found := 0, 0
 	for _, path := range paths {
-		switch s := guard.Look(path, slices.Contains(known, path)); {
-		case s.Gone:
-		case s.Bad || s.Old:
+		s := guard.Look(path, slices.Contains(known, path))
+		if s.Gone {
+			continue
+		}
+		found++
+		if s.Bad || s.Old {
 			c.bad(c.devq+" install", "%s: %s", s.Path, s.Text)
-		default:
-			guarded = true
+		} else {
+			guarded++
 			c.ok("%s: %s", s.Path, s.Text)
 		}
 	}
-	if len(paths) == 0 && c.keepers() {
+	fmt.Fprintf(c.stdout, "info     guard coverage: %d/%d adb paths\n", guarded, found)
+	if found == 0 && c.keepers() {
 		c.bad("install the Android platform-tools, then "+c.devq+" install", "there is no adb here, and keepers need one")
-	} else if !guarded && len(paths) == 0 {
+	} else if found == 0 {
 		c.ok("there is no adb here, so no guard is needed")
 	}
 	lifted, err := guard.Lifted(device.Names())
@@ -248,6 +295,9 @@ func (c *checkup) keepers() bool {
 
 func (c *checkup) watcher(s *store.Store) {
 	if !c.keepers() {
+		if c.machine != nil {
+			c.ok("policy: requester only, watcher and keeper model: not applicable")
+		}
 		return
 	}
 	if c.settings == nil {
@@ -295,14 +345,14 @@ func (c *checkup) signs(s *store.Store) {
 		return
 	}
 	log := filepath.Join(c.home, "watch.log")
-	if primary := c.settings.StandbyFor; primary != "" {
+	primary := c.settings.StandbyFor
+	if primary != "" {
 		if name, err := store.SignName(primary); err != nil || s.Signs()[name] == "" {
 			c.bad(fmt.Sprintf("check the name with devq doctor on the primary and give it with %s install --standby-for; or start the watcher there", c.devq),
 				"%s, which this machine stands in for, has never given a sign of life", primary)
 		} else {
 			c.ok("%s, which this machine stands in for, is known to the queue", primary)
 		}
-		return // a standby that does not serve gives no sign
 	}
 	name, err := store.SignName(c.here)
 	if err != nil {
@@ -313,12 +363,17 @@ func (c *checkup) signs(s *store.Store) {
 	switch {
 	case err != nil:
 		c.bad("read "+log+"; right after a new copy of the queue, wait a few minutes", "the watcher's sign of life could not be checked: %v", err)
+	case primary != "" && (sign == nil || !sign.Standby || !sign.Serves):
+		c.ok("standby waiting for %s", primary)
 	case sign == nil:
 		c.bad("read "+log+"; right after a start, wait a minute", "the queue has no sign of life of this machine's watcher")
 	case now.Sub(sign.At) > takeoverAfter:
 		c.bad("read "+log, "the watcher's last sign of life is from %s", sign.At.Format(timeStamp+" MST"))
 	default:
-		c.ok("the watcher gives signs of life")
+		if primary != "" {
+			c.ok("standby serving for %s on %s", primary, cmp.Or(strings.Join(sign.Only, ", "), "all devices"))
+		}
+		c.ok("the watcher's last sign of life: %s", sign.At.UTC().Format(time.RFC3339))
 		for _, d := range sign.Stuck {
 			c.bad("read "+log, "the keeper of %s does not wake", d)
 		}
@@ -338,7 +393,7 @@ func (c *checkup) threads() {
 	} else if !fresh {
 		c.bad("update T3 Code", "this t3 cannot start a fresh session (thread send --fresh), so no keeper can be woken")
 	} else {
-		c.ok("t3 can start a fresh session")
+		c.ok("t3 can start a fresh session (policy: fresh sessions for keeper wakes, any model or effort)")
 	}
 	const keeperOf = "the keeper of "
 	threads := map[string]string{"the Owner": c.settings.Owner}
@@ -351,28 +406,14 @@ func (c *checkup) threads() {
 		} else {
 			c.ok("the thread of %s exists", who)
 			if name, is := strings.CutPrefix(who, keeperOf); is {
-				c.model(name, threads[who])
+				model, effort, err := t3.Runs(threads[who])
+				if err != nil {
+					c.bad("look in T3 Code at the keeper thread configuration", "the model of the keeper of %s could not be checked: %v", name, err)
+				} else {
+					c.ok("the keeper of %s runs on %s with effort %s", name, model, cmp.Or(effort, "unknown"))
+				}
 			}
 		}
-	}
-}
-
-// The model of every keeper, as the spec decides.
-const (
-	keeperModel  = "claude-opus-5-6"
-	keeperEffort = "medium"
-)
-
-func (c *checkup) model(name, thread string) {
-	fix := fmt.Sprintf("choose %s with effort %s in that thread in T3 Code", keeperModel, keeperEffort)
-	model, effort, err := c.settings.server().Runs(thread)
-	switch {
-	case err != nil:
-		c.bad("look in T3 Code; "+fix, "the model of the keeper of %s could not be checked: %v", name, err)
-	case model != keeperModel || effort != keeperEffort:
-		c.bad(fix, "the keeper of %s runs on %s with effort %s", name, model, cmp.Or(effort, "unknown"))
-	default:
-		c.ok("the keeper of %s runs on %s with effort %s", name, model, effort)
 	}
 }
 

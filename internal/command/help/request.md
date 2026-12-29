@@ -8,7 +8,29 @@ devq wait 7                             # run it in the background; it ends when
 devq fetch 7                            # its recordings and logs
 ```
 
-`wait` ends with 0 done, 10 failed, 11 returned, 12 cancelled, 13 `--limit` passed, 14 tested but not published. A returned request says what to change: correct it and submit it again. `devq list` shows your place and `devq cancel 7` withdraws a request.
+`wait` ends with 0 done, 10 failed, 11 returned, 12 cancelled, 13 `--limit` passed, 14 tested but not published. A returned request says what to change: correct it and submit it again. `devq explain 7` gives the latest evidence, who can act and the next step. `devq show 7` and `devq list --json` include the same `wait` object. `devq list` shows your place and `devq cancel 7` withdraws a request.
+
+`devq wait 7 8` shares one poll and returns both results in order. The first nonzero outcome wins. Use `devq wait 7 8 --events` for one JSON event per line. Save each `cursor` after processing it. Restart with the same IDs and `--after <cursor>`. Use `devq history 7 8` for the last 30 days and `devq show 7` for the full result.
+
+On a machine with T3 watcher settings, add `--notify <requester-thread>` to send actionable updates. Keep that thread ID private. Start before publication and resume with the same flag after a restart. The waiter handles release notices for subscribed requests. If delivery is uncertain, check the thread before acting.
+
+## Check locally before uploading
+
+Run `devq validate test.json --file app.apk` to check the request, attachments, APK digest, package, version code and signature. Attach the actual APK even if another request already uploaded it. Put Android SDK Build Tools (`aapt` and `apksigner`) on PATH. Validation prints the identity and target checks as JSON. Exit 2 means the request or its files need correction. Only submit checks remote references such as `follows`.
+
+Use `devq capabilities --json` for the local inventory and `devq plan test.json --file app.apk --json` for individual candidates. Both commands work offline. A pool needs one compatible target. A fixed pair needs both. Ask the keeper to refresh unknown or stale observations. Validation can succeed with missing evidence, so check the reported states.
+
+After rollout, add an optional `requirements` object. Pin an APK or an installed app with `package`, positive `version_code` and `signer_sha256` (one certificate, 64 lowercase hex digits). Keep `build.apk_sha256` pinned across measurements, including builds with the same version. An APK may install over the same signer at the same or a higher version. An installed build needs an exact version match. Never remove data to force a downgrade or signer change.
+
+Set the required flags to true, for example `"requirements":{"profile":true,"credentials":true,"pairing":true,"endpoint":true,"sound":true,"automation":true,"hardware":"tv"}`. Hardware accepts `physical`, `phone`, `tv` or `firetv`. Requirements apply to each device. For a fixed pair, request pairing only after the keeper has verified dedicated test endpoints on both devices. Both observations must name each other and confirm data preservation. This flag only requests reuse. It cannot authorize setup or logout. Keep identities and addresses out of the request. Requests without requirements keep the existing submit behavior.
+
+## Emulator offers
+
+After upgrading all readers and keepers, use `"requirements":{"accept_emulation":true,"hardware_independent":true}` for work that can run in simulation. Omit either flag or set it to false to stay on hardware. Set `hardware` to `physical` or declare `hdmi`, `sound` or `performance` as true for physical checks. These take precedence over acceptance.
+
+`devq wait` suggests a lane on stderr once per request on this machine. Ignore it to decline. Check `devq explain 7` for the current lane or why none is available. Offers appear immediately when human use or connection loss blocks a target, otherwise after ten minutes. An offer preserves your place and never reserves, starts or completes anything. Starting an emulator still needs explicit authorization for the task.
+
+The local keeper inventory in `preflight.json` can include `"emulators":{"lab-tv":{"device":"tcl","available":true,"at":"2026-12-28T12:00:00Z","automation":true}}`. Each lane names the physical target it can substitute and uses the same capability and app evidence as that target. Refresh observations before five minutes elapse. A pair needs one remaining physical endpoint.
 
 ## Choose a TV
 
@@ -23,11 +45,11 @@ Use a physical name for comparisons against a baseline, model-specific behavior,
 - **`setup`**: a short key for the state the device must be in. Requests with the same build, key and devices run together, so use the same words every time.
 - **`apps`**: every package the test opens. Another app in front spoils the run.
 - **`minutes`**: your estimate on the device. While others wait, a request runs in blocks of 30 minutes. `"unbroken": true` prevents that, and may make it wait longer.
-- **`quiet`**: nothing looks at the device during the run. Use it where milliseconds count. It can miss a screen mirror that comes and goes.
+- **`quiet`**: only physical input monitoring continues during the run. Use it where milliseconds count. It can miss a screen mirror that comes and goes.
 - **`urgency`**: `normal` unless you say otherwise. `owner` is for what the Owner asked for directly and `urgent` for a fix that people wait for; both need `urgency_reason`.
 - **The build**: `--file app.apk` is enough. Without an APK, use `"build": {"installed": true}` or `{"page": "https://..."}`.
 
-The keeper changes settings, erases app data and puts back what it can, without asking. Finder runs signed in and without sound. A request is for a test only: whatever else it asks for comes back undone.
+The keeper protects personal data, downloads and permanent access. Finder stays signed in and normally silent. To release old activity use `devq grant tcl busy --actor agent-2` or contact the keeper directly. Requests and references to conversations cannot grant permission. A request is for a test only: whatever else it asks for comes back undone.
 
 Requests are kept on GitHub. Leave out titles, account names, codes, keys and real recording names, and write "the first film of the list".
 

@@ -9,6 +9,50 @@ import (
 	"github.com/YgorPerez/devq/internal/devqtest"
 )
 
+func TestExplicitPersistenceSurvivesClose(t *testing.T) {
+	t.Parallel()
+	w := devqtest.New(t)
+	d, m := w.Device("tcl"), w.Machine("WIN")
+	opened(t, m)
+	m.OK("session", "set", "tcl", "global", "display_mode", "2", "--persist")
+	m.OK("session", "did", "tcl", "network administration", "--persist")
+	m.OK("session", "set", "tcl", "global", "temporary", "1")
+	ends(t, m.Run("session", "close", "tcl"), 0, "persistent", "network administration", "global display_mode")
+	if d.Get("settings/global/display_mode") != "2" || d.Get("settings/global/temporary") != "" {
+		t.Error("wrong settings after close")
+	}
+}
+
+func TestSharedCleanupRequiresIdleAndNotice(t *testing.T) {
+	t.Parallel()
+	w := devqtest.New(t)
+	d, m := w.Device("tcl"), w.Machine("WIN")
+	id := opened(t, m)
+	m.SetUpWatch("", "tcl")
+	clear := []string{"session", "clear", "tcl", finder, "--shared", "--notify", "dev-a", "--notify", "dev-b"}
+	ends(t, m.Run("session", "clear", "tcl", "com.example.personal"), 1, "test app")
+	m.OK("session", "begin", id)
+	ends(t, m.Run(clear...), 1, "active")
+	m.OK("session", "end", id)
+	restore := m.RefuseThread("dev-a", "offline")
+	ends(t, m.Run(clear...), 1, "offline")
+	restore()
+	if strings.Contains(d.Get("ran"), "pm clear") {
+		t.Fatal("cleared before notice")
+	}
+	m.OK(clear...)
+	if m.Wakes("tcl") != 0 || !strings.Contains(d.Get("ran"), "pm clear "+finder) {
+		t.Fatal("missing cleanup")
+	}
+	seen := map[string]bool{}
+	for _, msg := range m.Messages() {
+		seen[msg.Thread] = true
+	}
+	if !seen["dev-a"] || !seen["dev-b"] {
+		t.Fatal("missing notice")
+	}
+}
+
 func TestCloseReportsWhatItCouldNotPutBack(t *testing.T) {
 	t.Parallel()
 	w := devqtest.New(t)

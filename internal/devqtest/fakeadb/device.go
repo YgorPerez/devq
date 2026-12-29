@@ -86,6 +86,9 @@ func onDevice() bool {
 	}
 	switch args[0] {
 	case "get-state":
+		if reason := d.Get("state-error"); reason != "" {
+			fail(errors.New(reason))
+		}
 		fmt.Println("device")
 	case "disconnect":
 	case "shell":
@@ -124,6 +127,9 @@ func runServer(root, connected, port, usb string) {
 
 func deviceShell(d fakedevice.Folder, script string, usb bool) {
 	switch {
+	case script == "sleep 12":
+		d.Set("sleeping", "yes")
+		time.Sleep(12 * time.Second)
 	case strings.HasPrefix(script, ": devq-lock"):
 		// The device's side outlives this client, as a shell on the device does.
 		self, err := os.Executable()
@@ -142,7 +148,12 @@ func deviceShell(d fakedevice.Folder, script string, usb bool) {
 		fmt.Print(visit(d))
 	case strings.HasPrefix(script, ": devq-watch"):
 		watch(d, usb)
+	case strings.HasPrefix(script, ": devq-identity"):
+		fmt.Print(d.Get("id"))
 	case strings.HasPrefix(script, ": devq-probe"):
+		if reason := d.Get("probe-error"); reason != "" {
+			fail(errors.New(reason))
+		}
 		for _, m := range regexp.MustCompile(`echo '#(\w+)'`).FindAllStringSubmatch(script, -1) {
 			fmt.Printf("#%s\n%s", m[1], section(d, m[1], usb))
 		}
@@ -253,7 +264,7 @@ func holdLock(d fakedevice.Folder) {
 				lines <- strings.TrimSuffix(line, "\n")
 			}
 		}()
-		began := false
+		began, monitor := false, false
 		for {
 			var line string
 			ok := true
@@ -261,6 +272,10 @@ func holdLock(d fakedevice.Folder) {
 			case line, ok = <-lines:
 			case <-time.After(50 * time.Millisecond):
 				ok = d.Online()
+				if event := d.Get("physical"); monitor && event != "" {
+					fmt.Println("/dev/input/event2: " + event)
+					d.Remove("physical")
+				}
 			}
 			switch {
 			case !ok && began:
@@ -273,6 +288,18 @@ func holdLock(d fakedevice.Folder) {
 				undo()
 				began = true
 				fmt.Println(said)
+			case line == "monitor":
+				monitor = true
+				fmt.Println("OK")
+			case strings.HasPrefix(line, "yield "):
+				d.Set("human", strings.TrimPrefix(line, "yield ")+"\n")
+				fmt.Println("OK")
+				d.Remove("closed")
+				if began {
+					d.Remove("undo")
+				}
+				d.Remove("owner")
+				return nil
 			case line == "ping":
 				fmt.Println("PONG")
 			case strings.HasPrefix(line, "undo "):
