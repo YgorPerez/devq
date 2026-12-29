@@ -46,6 +46,30 @@ func TestHumanInputStopsQuietWork(t *testing.T) {
 	m.OK("in-use", "tcl")
 }
 
+func TestHumanInputCancelsVisitCheckOnPairedDevice(t *testing.T) {
+	t.Parallel()
+	w := devqtest.New(t)
+	tv, phone, m := w.Device("tcl"), w.Device("redmi"), w.Machine("WIN")
+	// Both the query and its deadline outlive Until. Only cancellation lets
+	// the holder reach restoration while the fake adb is stalled.
+	m.Env = append(m.Env, "DEVQ_VISIT_LIMIT=1m", "DEVQ_BEFORE_RESTORE="+tv.Path("restoring"))
+	defer tv.Remove("restoring")
+	id := opened(t, m, `device="redmi"`, `second_device="tcl"`)
+	m.OK("session", "begin", id)
+	tv.Set("stall-visit", "yes")
+	tv.Set("net", peer)
+	tv.Until("visit query running", func() bool { return tv.Get("checking-visit") != "" })
+	start := time.Now()
+	phone.Set("physical", "EV_KEY KEY_ENTER DOWN")
+	tv.Until("visit query canceled", func() bool { return tv.Get("restoring") != "" })
+	t.Logf("watch shutdown took %v", time.Since(start))
+	tv.Remove("restoring")
+	start = time.Now()
+	tv.Until("both locks released", func() bool { return tv.Get("owner")+phone.Get("owner") == "" })
+	t.Logf("restoration and release took %v", time.Since(start))
+	ends(t, m.Run("session", "close", "tcl"), 0, "human input on redmi", "spoiled")
+}
+
 func TestHumanInputSurvivesLockRelease(t *testing.T) {
 	t.Parallel()
 	w := devqtest.New(t)

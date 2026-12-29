@@ -230,6 +230,7 @@ func TestTheLeaseOfAPrimaryThatIsGoneDoesNotCount(t *testing.T) {
 func TestTheStandbyWaitsForTheLockOnTheDevice(t *testing.T) {
 	t.Parallel()
 	w, win, laptop := two(t)
+	tcl := w.Device("tcl")
 	lose := win.CanLoseNetwork()
 	laptop.OwnPorts()
 	win.Watch()
@@ -239,8 +240,12 @@ func TestTheStandbyWaitsForTheLockOnTheDevice(t *testing.T) {
 	claim(t, win, "tcl")
 	win.OK("session", "open", id)
 	win.OK("session", "begin", id)
+	// The standby connects, but identity is still pending at the first recheck.
+	tcl.Remove("visit")
+	tcl.Set("delay-identity", "yes")
 	restore := lose()
 	w.Passes(28 * time.Minute)
+	want(t, "visit checked during identity", tcl.Get("visit-checked"), "yes")
 	want(t, "messages on the standby", len(laptop.Messages()), 0)
 	if r := show(t, laptop, id); r["state"] != "running" || r["interrupted"] != nil {
 		t.Errorf("the request is %v, interrupted %v", r["state"], r["interrupted"])

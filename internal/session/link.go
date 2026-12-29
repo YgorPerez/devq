@@ -325,12 +325,17 @@ func (l *link) stop() {
 func (l *link) adb(limit time.Duration, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
-	cmd := l.command(ctx, args...)
-	proc.Hide(cmd)
-	out, err := cmd.CombinedOutput()
+	out, err := l.adbContext(ctx, args...)
 	if ctx.Err() != nil {
 		err = fmt.Errorf("no answer in %v", limit)
 	}
+	return out, err
+}
+
+func (l *link) adbContext(ctx context.Context, args ...string) (string, error) {
+	cmd := l.command(ctx, args...)
+	proc.Hide(cmd)
+	out, err := cmd.CombinedOutput()
 	return strings.TrimSpace(string(out)), err
 }
 

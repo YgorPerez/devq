@@ -145,10 +145,24 @@ func deviceShell(d fakedevice.Folder, script string, usb bool) {
 	case strings.HasSuffix(script, "/devq.visit"):
 		d.Set("visit", "")
 	case strings.HasPrefix(script, ": devq-visited"):
+		if d.Get("stall-visit") != "" {
+			d.Set("checking-visit", "yes")
+			time.Sleep(90 * time.Second)
+		}
 		fmt.Print(visit(d))
+		if d.Get("delay-identity") != "" {
+			d.Set("visit-checked", "yes")
+		}
 	case strings.HasPrefix(script, ": devq-watch"):
 		watch(d, usb)
 	case strings.HasPrefix(script, ": devq-identity"):
+		if d.Get("delay-identity") != "" {
+			for start := time.Now(); d.Get("visit-checked") == ""; time.Sleep(10 * time.Millisecond) {
+				if time.Since(start) > 15*time.Second {
+					fail(errors.New("the holder never checked the visit marker"))
+				}
+			}
+		}
 		fmt.Print(d.Get("id"))
 	case strings.HasPrefix(script, ": devq-probe"):
 		if reason := d.Get("probe-error"); reason != "" {

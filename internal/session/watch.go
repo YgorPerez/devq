@@ -1,6 +1,7 @@
 package session
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"strings"
@@ -175,10 +176,9 @@ func (h *holder) checkPeers(x *hold, peers []string, visit bool, run *Run) {
 	known := slices.ContainsFunc(run.Saw, func(s Sighting) bool { return s.Device == x.device.Name && s.What == otherClient })
 	h.mu.Unlock()
 	if len(peers) == x.own()+1 && !visit && !known {
-		// A visitor connects first and leaves its mark a moment later.
-		time.Sleep(2 * time.Second)
-		out, _ := x.shell(": devq-visited\n" + visited) // without an answer nobody visits
-		visit = strings.TrimSpace(out) == "VISIT"
+		// Held must verify the hardware after connecting and before marking
+		// its visit. Keep the original sighting even if the peer disconnects.
+		visit = h.confirmVisit(x, run)
 	}
 	switch {
 	case visit && len(peers) == x.own()+1:
@@ -186,6 +186,28 @@ func (h *holder) checkPeers(x *hold, peers []string, visit bool, run *Run) {
 		h.see(run, x, otherClient, fmt.Sprintf("%d are connected, this session is %d of them: %s", len(peers), x.own(), join(peers)), h.now())
 	case len(peers) < x.own():
 		h.note(run, "%s does not show who is connected to its adb", x.device.Name)
+	}
+}
+
+func (h *holder) confirmVisit(x *hold, run *Run) bool {
+	limit := seam.Duration("DEVQ_VISIT_LIMIT", 10*time.Second, 2*time.Minute)
+	ctx, cancel := context.WithTimeout(h.visits, limit)
+	defer cancel()
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(time.Second):
+		}
+		out, err := x.adbContext(ctx, "-s", x.Serial, "shell", "-T", ": devq-visited\n"+visited)
+		if err != nil {
+			if h.visits.Err() != nil {
+				return false
+			}
+			h.note(run, "%s could not confirm a visit: %v", x.device.Name, err)
+		} else if out == "VISIT" {
+			return true
+		}
 	}
 }
 

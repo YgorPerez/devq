@@ -27,9 +27,10 @@ import (
 
 // holder is the process that has the session.
 type holder struct {
-	lane  *laneProcess
-	now   func() time.Time
-	links []*hold
+	visits context.Context // canceled when any device needs to yield
+	lane   *laneProcess
+	now    func() time.Time
+	links  []*hold
 
 	orders  sync.Mutex // one order at a time
 	ended   bool       // guarded by orders
@@ -265,6 +266,9 @@ func (h *holder) allow(apps []string) error {
 
 // run serves the session until it ends.
 func (h *holder) run(listener net.Listener) {
+	var cancelVisits context.CancelFunc
+	h.visits, cancelVisits = context.WithCancel(context.Background())
+	defer cancelVisits()
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 	if h.lane != nil {
@@ -291,6 +295,8 @@ func (h *holder) run(listener net.Listener) {
 			case <-h.done:
 				return
 			}
+			// end may itself be waiting for a watch on the other device.
+			cancelVisits()
 			h.end("")
 		}()
 	}
