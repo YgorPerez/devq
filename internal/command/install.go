@@ -40,7 +40,7 @@ const (
 	installUsage = "[--role primary|standby|requester] [--standby-for machine] [--settings file | -] [--machine name] [--bin folder] [--adb file]..."
 	installAbout = `set this machine up, or update it to this devq; needs --role the first time only;
       --settings has the T3 threads of the keepers, as watch.json in the README,
-      and "devices", the serial and model of a device that devq has wrong;
+      and "devices", the private addresses, serials and models (see README);
       primary and standby also get the watcher, started when you sign in;
       a request or a release that runs goes on undisturbed`
 )
@@ -88,9 +88,6 @@ func install(e env, args []string) error {
 		if now.Program, err = programPath(*bin, old.Program); err != nil {
 			return err
 		}
-		if now.Machine, err = machineName(*machine, old.Machine); err != nil {
-			return err
-		}
 		given, err := e.givenSettings(*settingsFrom)
 		if err != nil {
 			return err
@@ -100,6 +97,9 @@ func install(e env, args []string) error {
 			if files.devices, err = device.Corrected(given.Devices); err != nil {
 				return usageError("--settings: %v", err)
 			}
+		}
+		if now.Machine, err = machineName(*machine, old.Machine); err != nil {
+			return err
 		}
 		if now.Role != roleRequester {
 			if files.watch, err = newSettings(now, *standbyFor, given.watchSettings); err != nil {

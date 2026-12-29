@@ -288,6 +288,8 @@ func TestAnInstallThatLacksSomethingChangesNothing(t *testing.T) {
 		{win.threads("tcl"), "--role primary --settings - --standby-for WIN", "standby"},
 		{win.threads("tcl"), "--role primary --settings - --machine OTHER", "tailnet"},
 		{win.threads("tcl"), "--role requester --settings -", "no keepers"},
+		{`{"devices": {"tcl": {"ip":"203.0.113.5"}}}`, "--role requester --settings -", "invalid private address"},
+		{`{"devices": {"tcl": {"ip":"10.0.0.3"}, "redmi":{"ip":"10.0.0.3"}}}`, "--role requester --settings -", "address already belongs"},
 		{`{"devices": {"toaster": {"serial": "X99TCLSERIAL"}}}`, "--role requester --settings -", "toaster"},
 		{`{"devices": {"tcl": {"serial": "X9"}}}`, "--role requester --settings -", "not the serial of tcl"},
 	} {
