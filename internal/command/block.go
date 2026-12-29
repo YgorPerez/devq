@@ -58,6 +58,14 @@ func pause(e env, args []string) error {
 		if err != nil {
 			return err
 		}
+		if r.Mixed != nil {
+			if _, err := q.mixedResult(r, request.Paused, nil); err != nil {
+				return err
+			}
+			if *unstarted && r.Mixed.Started {
+				return errors.New("provide progress after starting a mixed session")
+			}
+		}
 		mates, err := q.unstartedMates(r)
 		if err != nil {
 			return err

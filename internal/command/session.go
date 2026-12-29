@@ -181,10 +181,56 @@ func sessionOpen(e env, args []string) error {
 	for _, name := range devices {
 		released[name] = q.Released(name)
 	}
+	if r.Mixed != nil {
+		here, errHere := thisMachine()
+		if errHere != nil {
+			return errHere
+		}
+		if here != r.Run.Machine {
+			return errors.New("open the mixed session on its keeper machine")
+		}
+		// Only one opener may start the adapter, even across concurrent CLI calls.
+		err = o.change("Start mixed session", func(q *queue) error {
+			current, err := q.held(id, holder)
+			if err != nil {
+				return err
+			}
+			if current.Mixed == nil || current.Mixed.Attempt != r.Mixed.Attempt || current.Mixed.Started {
+				return errors.New("mixed session already started or reservation changed")
+			}
+			if why, off := q.ownersDevice(current); off {
+				return errors.New(why)
+			}
+			current.Mixed.Started = true
+			r = current
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
 	s, err := session.Open(session.Plan{
-		BackfillFor: r.Run.BackfillFor, Released: released, Devices: devices, Holder: r.Run.String(), Request: id, LeaseUntil: r.Run.LeaseUntil, Apps: apps,
+		Mixed: r.Mixed, BackfillFor: r.Run.BackfillFor, Released: released, Devices: devices, Holder: r.Run.String(), Request: id, LeaseUntil: r.Run.LeaseUntil, Apps: apps,
 		Requirements: r.Requirements, Build: request.Build{APK: r.Build.APK},
 	}, "session", "hold")
+	if err != nil && r.Mixed != nil {
+		// A lost reply does not prove the holder failed to start.
+		live, checkErr := session.Current(r.Mixed.Physical)
+		if checkErr != nil || (live != nil && live.Mixed != nil && *live.Mixed == *r.Mixed) {
+			return errors.Join(err, checkErr, errors.New("verify mixed session before release"))
+		}
+		return errors.Join(err, o.change("Release failed mixed session", func(q *queue) error {
+			current, err := q.held(id, holder)
+			if err != nil {
+				return err
+			}
+			if current.Mixed == nil || *current.Mixed != *r.Mixed {
+				return errors.New("mixed reservation changed")
+			}
+			current.PutBack()
+			return nil
+		}))
+	}
 	if err != nil {
 		return err
 	}
@@ -227,6 +273,9 @@ func sessionBegin(e env, args []string) error {
 	s, err := session.Find(r.KeeperDevice())
 	if err != nil {
 		return err
+	}
+	if (s.Mixed != nil || r.Mixed != nil) && (s.Mixed == nil || r.Mixed == nil || *s.Mixed != *r.Mixed || len(s.Runs) > 0) {
+		return fmt.Errorf("mixed session attempt changed or already ran")
 	}
 	if (s.BackfillFor != 0 || r.Run.BackfillFor != 0) && (s.Request != id || s.BackfillFor != r.Run.BackfillFor || !s.LeaseUntil.Equal(r.Run.LeaseUntil)) {
 		return fmt.Errorf("open a matching backfill session for request %d", id)

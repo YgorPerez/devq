@@ -26,6 +26,7 @@ import (
 
 // holder is the process that has the session.
 type holder struct {
+	lane  *laneProcess
 	now   func() time.Time
 	links []*hold
 
@@ -84,6 +85,7 @@ func Hold(in io.Reader, out io.WriteCloser, problems io.Writer) error {
 					err = errors.Join(err, fmt.Errorf("could not restore %s on %s: %w", c.What, c.Device, undoErr))
 				}
 			}
+			err = errors.Join(err, h.stopLane())
 			h.release()
 			return err
 		}
@@ -265,6 +267,12 @@ func (h *holder) allow(apps []string) error {
 func (h *holder) run(listener net.Listener) {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
+	if h.lane != nil {
+		go func() {
+			<-h.lane.done
+			h.end("emulator lane disconnected", false)
+		}()
+	}
 	var answers sync.WaitGroup
 	go func() {
 		for {
@@ -367,7 +375,11 @@ func (h *holder) follow(o Order) answer {
 			err = errors.New("playback requires this request's active run")
 		}
 	case "begin":
-		a.Run, err = h.begin(o)
+		if h.state.Mixed != nil && (len(h.state.Runs) > 0 || o.Request != h.state.Request) {
+			err = errors.New("mixed session only allows one run of its reserved request")
+		} else {
+			a.Run, err = h.begin(o)
+		}
 	case "end":
 		a.Run, err = h.endRun(o.Request)
 	case "persist":
@@ -530,6 +542,9 @@ func (h *holder) end(early string, dropped bool) *Report {
 			continue
 		}
 		h.putBack(x, changes, report)
+	}
+	if err := h.stopLane(); err != nil {
+		report.Left = append(report.Left, err.Error())
 	}
 	h.release()
 	h.mu.Lock()

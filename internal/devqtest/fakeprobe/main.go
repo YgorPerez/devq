@@ -10,6 +10,22 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "lane" {
+		f, err := os.Create(os.Getenv("FAKE_LANE"))
+		if err != nil {
+			os.Exit(1)
+		}
+		defer f.Close()
+		fmt.Fprintln(f, "start", os.Args[2])
+		if os.Getenv("FAKE_WRONG_LANE") != "" {
+			os.Args[3] = "wrong"
+		}
+		fmt.Printf(`{"device":%q,"available":true}`+"\n", os.Args[3])
+		var b [1]byte
+		os.Stdin.Read(b[:])
+		fmt.Fprintln(f, "stop", os.Args[2])
+		return
+	}
 	if os.Getenv("ANDROID_SERIAL") == "" || os.Getenv("ANDROID_ADB_SERVER_PORT") == "" {
 		os.Exit(1)
 	}

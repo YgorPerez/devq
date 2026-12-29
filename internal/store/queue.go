@@ -14,6 +14,8 @@ import (
 	"github.com/YgorPerez/devq/internal/request"
 )
 
+const mixedFile = "mixed.json"
+
 const requestDir = "requests/"
 
 // Queue is every request at one moment.
@@ -69,13 +71,26 @@ func (s *Store) Change(message string, now time.Time, change func(*Queue) error)
 				return nil, err
 			}
 		}
+		active := map[int]*request.Mixed{}
 		for _, r := range q.Requests {
+			if r.State == request.Running && r.Mixed != nil {
+				active[r.ID] = r.Mixed
+			}
 			data, err := request.Encode(r)
 			if err != nil {
 				return nil, err
 			}
 			if name := fileOf(r.ID); string(files[name]) != string(data) {
 				changed[name] = data
+			}
+		}
+		if len(active) > 0 || files[mixedFile] != nil {
+			data, err := json.Marshal(active)
+			if err != nil {
+				return nil, err
+			}
+			if !bytes.Equal(data, files[mixedFile]) {
+				changed[mixedFile] = data
 			}
 		}
 		return changed, nil
@@ -122,6 +137,31 @@ func parse(files Files) (*Queue, error) {
 			continue
 		}
 		q.Requests = append(q.Requests, r)
+	}
+	// An older watcher may already have interrupted a lease. Never attach
+	// its reservation to a subsequent claim, even at the same clock tick.
+	var active map[int]request.Mixed
+	if data := files[mixedFile]; data != nil {
+		if err := json.Unmarshal(data, &active); err != nil {
+			return nil, fmt.Errorf("read mixed reservations: %w", err)
+		}
+	}
+	for _, r := range q.Requests {
+		if r.State != request.Running {
+			continue
+		}
+		if r.Run == nil {
+			return nil, fmt.Errorf("running request %d has no lease", r.ID)
+		}
+		m, ok := active[r.ID]
+		if ok && strings.HasSuffix(r.Run.Keeper, " / mixed "+m.Attempt) {
+			if m.Attempt == "" || m.Lane == "" || m.Physical == m.Simulated || !slices.Contains(r.Spec.Devices(), m.Physical) || !slices.Contains(r.Spec.Devices(), m.Simulated) {
+				return nil, fmt.Errorf("invalid mixed reservation for request %d", r.ID)
+			}
+			r.Mixed = &m
+		} else if strings.Contains(r.Run.Keeper, " / mixed ") {
+			return nil, fmt.Errorf("missing mixed reservation for request %d", r.ID)
+		}
 	}
 	slices.SortFunc(q.Requests, func(a, b *request.Request) int { return a.ID - b.ID })
 	return q, nil

@@ -24,6 +24,9 @@ func holderFlags(flags *flag.FlagSet) func(device string) (request.Holder, error
 	machine := flags.String("machine", "", "")
 	return func(device string) (request.Holder, error) {
 		h := request.Holder{Machine: *machine, Keeper: *keeper}
+		if strings.Contains(h.Keeper, " / mixed ") {
+			return h, errors.New("reserved mixed keeper suffix")
+		}
 		if h.Keeper == "" {
 			h.Keeper = device + " keeper"
 		}
@@ -40,6 +43,7 @@ func holderFlags(flags *flag.FlagSet) func(device string) (request.Holder, error
 
 // block is what a keeper has to know about the batch it runs.
 type block struct {
+	Mixed        *request.Mixed `json:"mixed,omitempty"`
 	releaseMates bool
 	LeaseUntil   time.Time          `json:"lease_until"`
 	PauseAt      *time.Time         `json:"pause_at,omitempty"` // set while others wait, or the Owner uses a device
@@ -51,7 +55,7 @@ type block struct {
 
 // blockOf describes the block of a running request.
 func (q *queue) blockOf(r *request.Request, away map[string]string) block {
-	b := block{LeaseUntil: r.Run.LeaseUntil}
+	b := block{Mixed: r.Mixed, LeaseUntil: r.Run.LeaseUntil}
 	if why, is := q.ownersDevice(r); is {
 		b.PauseAt, b.PauseWhy = &q.now, why
 		b.releaseMates = true
@@ -70,6 +74,7 @@ func (q *queue) blockOf(r *request.Request, away map[string]string) block {
 func next(e env, args []string) error {
 	flags := newFlags()
 	name := flags.String("device", "", "")
+	mixed := flags.String("mixed", "", "")
 	var checkpoint string
 	flags.Func("retry", "", func(value string) error {
 		if value == "" {
@@ -109,6 +114,27 @@ func next(e env, args []string) error {
 			return err
 		}
 		away = q.away(away)
+		var reservation *request.Mixed
+		if *mixed != "" {
+			here, err := thisMachine()
+			if err != nil {
+				return err
+			}
+			if by.Machine != here {
+				return errors.New("mixed claims must run on the local keeper machine")
+			}
+			id, err := toID(*mixed)
+			if err != nil {
+				return err
+			}
+			for device, why := range q.away(o.awayNow(make(map[string]store.Incident))) {
+				away[device] = why
+			}
+			reservation, err = q.reserveMixed(id, *name, away)
+			if err != nil {
+				return err
+			}
+		}
 		eligible, blocked, err := eligibleFor(q.Requests, *name, q.now)
 		if err != nil {
 			return err
@@ -126,12 +152,19 @@ func next(e env, args []string) error {
 			} // Commit the pause even when the pair still waits.
 			return idle
 		}
+		keeper := by
+		if reservation != nil {
+			if batch.Requests[0].Mixed != reservation {
+				return fmt.Errorf("request %d goes first", batch.Requests[0].ID)
+			}
+			keeper.Keeper += " / mixed " + reservation.Attempt
+		}
 		if checkpoint != "" {
 			if err := q.checkRetry(batch.Requests[0], checkpoint); err != nil {
 				return err
 			}
 		}
-		if err := batch.Claim(by, q.now); err != nil {
+		if err := batch.Claim(keeper, q.now); err != nil {
 			return err
 		}
 		claimed = q.blockOf(batch.Requests[0], away)
@@ -237,7 +270,15 @@ func finish(e env, args []string) error {
 		if err := stopBackfillSession(r); err != nil {
 			return err
 		}
-		if err := r.Finish(by, outcome, *reason, result, q.now); err != nil {
+		evidence := result
+		mixed := r.Mixed != nil
+		if mixed {
+			evidence, err = q.mixedResult(r, outcome, result)
+			if err != nil {
+				return err
+			}
+		}
+		if err := r.Finish(by, outcome, *reason, evidence, q.now); err != nil {
 			return err
 		}
 		if *release {
@@ -248,6 +289,9 @@ func finish(e env, args []string) error {
 		r.ResultFiles = append(r.ResultFiles, sending...)
 		r.Deliver(q.now)
 		released = nil
+		if mixed {
+			return nil
+		} // checked requests always run alone
 		mates, err := q.unstartedMates(r)
 		if err != nil {
 			return err
@@ -347,7 +391,7 @@ func eligibleFor(requests []*request.Request, name string, now time.Time) ([]*re
 	var blocked []error
 	var inv *preflight.Inventory
 	for _, r := range requests {
-		if r.Open() && r.Requirements != nil && slices.Contains(r.Devices(), name) {
+		if r.Mixed == nil && r.Open() && r.Requirements != nil && slices.Contains(r.Devices(), name) {
 			if inv == nil {
 				current, err := preflight.Load()
 				if err != nil {

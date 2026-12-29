@@ -20,6 +20,11 @@ import (
 // never a program supplied by a request or a cached planning observation.
 func (h *holder) recheck() error {
 	r := h.state.Requirements
+	if h.state.Mixed != nil {
+		if why := preflight.EmulationBlocked(r); why != "" {
+			return fmt.Errorf("mixed session: %s", why)
+		}
+	}
 	if r == nil {
 		return nil
 	}
@@ -34,6 +39,17 @@ func (h *holder) recheck() error {
 		return err
 	}
 	s := request.Spec{Device: h.state.Devices[0], Requirements: r, Build: h.state.Build}
+	if m := h.state.Mixed; m != nil {
+		s.SecondDevice = m.Simulated
+		plan := inv.Evaluate(s, h.now())
+		delete(plan, m.Simulated)
+		if err := plan.Require(false, true); err != nil {
+			return err
+		}
+		if err := h.startLane(inv, s); err != nil {
+			return err
+		}
+	}
 	if len(h.state.Devices) > 1 {
 		s.SecondDevice = h.state.Devices[1]
 	}

@@ -11,6 +11,7 @@ import (
 )
 
 type explanation struct {
+	Mixed    *request.Mixed   `json:"mixed,omitempty"`
 	Emulator *preflight.Offer `json:"emulator,omitempty"`
 	*store.Incident
 	Stage       string    `json:"stage"`
@@ -29,8 +30,8 @@ type described struct {
 
 func (q *queue) describe(r order.Entry, hold string, away map[string]string, incidents map[string]store.Incident) explanation {
 	x := explanation{
-		Emulator: q.offer(r.Request, away),
-		Stage:    "eligibility", Reason: r.Why, Evidence: r.SubmittedAt, Role: "keeper",
+		Mixed: r.Mixed, Emulator: q.offer(r.Request, away),
+		Stage: "eligibility", Reason: r.Why, Evidence: r.SubmittedAt, Role: "keeper",
 		Next: "check availability and claim", Uncertainty: "order is an estimate; availability unconfirmed",
 	}
 	end := q.now

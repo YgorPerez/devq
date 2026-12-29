@@ -206,3 +206,5 @@ Ask for one only when your ticket is to publish Finder. Once every device test i
 ```sh
 devq submit release.json --file app.apk
 ```
+
+For a pair, give the available keeper the request ID and explicit task authorization if you accept the suggested lane. A mixed result identifies the endpoints and separates physical and simulated evidence. Submit HDMI, sound and real performance checks separately so they remain pending on hardware.

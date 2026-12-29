@@ -40,11 +40,12 @@ type Facts struct {
 }
 
 type Inventory struct {
-	PairSetup string           `json:"pair_setup,omitempty"`
-	Emulators map[string]Lane  `json:"emulators,omitempty"`
-	Probe     string           `json:"probe"`
-	Enabled   bool             `json:"enabled"`
-	Devices   map[string]Facts `json:"devices"`
+	MixedRunner string           `json:"mixed_runner,omitempty"`
+	PairSetup   string           `json:"pair_setup,omitempty"`
+	Emulators   map[string]Lane  `json:"emulators,omitempty"`
+	Probe       string           `json:"probe"`
+	Enabled     bool             `json:"enabled"`
+	Devices     map[string]Facts `json:"devices"`
 }
 
 func Load() (Inventory, error) {

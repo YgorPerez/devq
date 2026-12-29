@@ -1,6 +1,7 @@
 package preflight
 
 import (
+	"fmt"
 	"maps"
 	"regexp"
 	"slices"
@@ -23,15 +24,19 @@ type Offer struct {
 	Unavailable string `json:"unavailable,omitempty"`
 }
 
-func Suggest(s request.Spec, targets []string, now time.Time, reason string) *Offer {
-	o := &Offer{Reason: reason}
-	r := s.Requirements
+func EmulationBlocked(r *request.Requirements) string {
 	if r == nil || !r.AcceptEmulation || !r.HardwareIndependent {
-		o.Unavailable = "requires explicit emulation acceptance and hardware independence"
-		return o
+		return "requires explicit emulation acceptance and hardware independence"
 	}
 	if r.Hardware == "physical" || r.HDMI || r.Sound || r.Performance {
-		o.Unavailable = "requires physical hardware"
+		return "requires physical hardware"
+	}
+	return ""
+}
+
+func Suggest(s request.Spec, targets []string, now time.Time, reason string, reserved map[string]int) *Offer {
+	o := &Offer{Reason: reason, Unavailable: EmulationBlocked(s.Requirements)}
+	if o.Unavailable != "" {
 		return o
 	}
 	inv, err := Load()
@@ -51,6 +56,10 @@ func Suggest(s request.Spec, targets []string, now time.Time, reason string) *Of
 		}
 		if !laneName.MatchString(name) {
 			reasons = append(reasons, "invalid lane name")
+			continue
+		}
+		if id := reserved[name]; id != 0 {
+			reasons = append(reasons, fmt.Sprintf("lane %s reserved by request %d", name, id))
 			continue
 		}
 		if why := lane.unavailable(s, now); why != "" {

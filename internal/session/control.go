@@ -145,6 +145,9 @@ func (s *State) Close() (*Report, error) {
 	if err != nil {
 		return nil, err
 	}
+	if s.Mixed != nil {
+		return report, nil
+	} // finish checks this attempt's report
 	return report, s.forget()
 }
 

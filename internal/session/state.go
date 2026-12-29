@@ -25,6 +25,7 @@ import (
 
 // Plan is what a session is opened for.
 type Plan struct {
+	Mixed        *request.Mixed        `json:"mixed,omitempty"`
 	BackfillFor  int                   `json:"backfill_for,omitempty"`
 	Released     map[string]time.Time  `json:"released,omitempty"`
 	Requirements *request.Requirements `json:"requirements,omitempty"`
@@ -89,15 +90,16 @@ type Loss struct {
 
 // Report is how a session ended.
 type Report struct {
-	Persistent []Change  `json:"persistent,omitempty"`
-	Devices    []string  `json:"devices"`
-	OpenedAt   time.Time `json:"opened_at"`
-	ClosedAt   time.Time `json:"closed_at"`
-	EndedEarly string    `json:"ended_early,omitempty"` // why, when nobody closed it
-	Runs       []*Run    `json:"runs"`
-	PutBack    []string  `json:"put_back"`
-	NotPutBack []Loss    `json:"not_put_back"`
-	Left       []string  `json:"left_running"` // processes of ours that would not end
+	Mixed      *request.Mixed `json:"mixed,omitempty"`
+	Persistent []Change       `json:"persistent,omitempty"`
+	Devices    []string       `json:"devices"`
+	OpenedAt   time.Time      `json:"opened_at"`
+	ClosedAt   time.Time      `json:"closed_at"`
+	EndedEarly string         `json:"ended_early,omitempty"` // why, when nobody closed it
+	Runs       []*Run         `json:"runs"`
+	PutBack    []string       `json:"put_back"`
+	NotPutBack []Loss         `json:"not_put_back"`
+	Left       []string       `json:"left_running"` // processes of ours that would not end
 }
 
 // Ended is a session that ended by itself.
@@ -190,7 +192,7 @@ func (s *State) forget() error {
 
 // report starts the report of a session that ends now.
 func (s *State) report(now time.Time, early string) *Report {
-	r := &Report{Persistent: s.Persistent, Devices: s.Devices, OpenedAt: s.OpenedAt, ClosedAt: now, EndedEarly: early, Runs: s.Runs,
+	r := &Report{Mixed: s.Mixed, Persistent: s.Persistent, Devices: s.Devices, OpenedAt: s.OpenedAt, ClosedAt: now, EndedEarly: early, Runs: s.Runs,
 		PutBack: []string{}, NotPutBack: []Loss{}, Left: []string{}}
 	if r.Runs == nil {
 		r.Runs = []*Run{}

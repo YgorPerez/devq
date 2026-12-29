@@ -25,8 +25,33 @@ func (s State) Closed() bool {
 	return s == Done || s == Failed || s == Returned || s == Cancelled
 }
 
+// Mixed describes a single reservation in the shared lane ledger.
+type Mixed struct {
+	Started   bool   `json:"started,omitempty"`
+	Physical  string `json:"physical"`
+	Simulated string `json:"simulated"`
+	Lane      string `json:"lane"`
+	Attempt   string `json:"attempt"`
+}
+
+// Only the physical endpoint participates in device scheduling and locking.
+func (r *Request) Devices() []string {
+	if r.Mixed != nil {
+		return []string{r.Mixed.Physical}
+	}
+	return r.Spec.Devices()
+}
+
+func (r *Request) KeeperDevice() string {
+	if r.Mixed != nil {
+		return r.Mixed.Physical
+	}
+	return r.Spec.KeeperDevice()
+}
+
 // Request is one request as the queue keeps it.
 type Request struct {
+	Mixed    *Mixed `json:"-"` // stored separately for strict legacy readers
 	ID       int    `json:"id"`
 	PoolName string `json:"pool,omitempty"`
 	Spec
@@ -131,6 +156,9 @@ func (r *Request) Claim(by Holder, now, until time.Time) error {
 
 // HeldBy says why that keeper does not hold the request, or nothing if it does.
 func (r *Request) HeldBy(by Holder) error {
+	if r.Mixed != nil {
+		by.Keeper += " / mixed " + r.Mixed.Attempt
+	}
 	refuse := func(format string, args ...any) error {
 		return NotHeld{fmt.Sprintf("request %d ", r.ID) + fmt.Sprintf(format, args...)}
 	}
@@ -157,6 +185,7 @@ func (e NotHeld) Error() string { return e.msg }
 // Pause ends a block of a running request, which continues later with this
 // progress. Its passes count from zero again.
 func (r *Request) Pause(progress json.RawMessage, left int, now time.Time) {
+	r.Mixed = nil
 	if r.SecondDevice != "" {
 		r.WaitingSince = now
 	}
@@ -166,6 +195,7 @@ func (r *Request) Pause(progress json.RawMessage, left int, now time.Time) {
 // PutBack puts back a claimed request that did not start. One that was
 // interrupted before still goes first.
 func (r *Request) PutBack() {
+	r.Mixed = nil
 	r.Interrupted = r.Run != nil && r.Run.Resumes
 	r.State, r.Run = Waiting, nil
 	if r.Progress != nil {
@@ -205,5 +235,6 @@ func (r *Request) Cancel(reason string, now time.Time) error {
 }
 
 func (r *Request) close(state State, reason string, now time.Time) {
+	r.Mixed = nil
 	r.State, r.Reason, r.ClosedAt = state, reason, &now
 }

@@ -167,3 +167,13 @@ Keep the pairing on the devices. The trusted probe identifies the dedicated test
 3. The keeper rechecks both ends for reciprocal pairing. Refresh both inventory entries for subsequent batches. A checked session verifies the pair under lock on every open. Running the pair command again on a compatible pair only verifies it, even without a setup program. Close leaves it intact.
 
 With preflight enabled or in a two-device session, cleanup requires a fresh probe for the exact package. Report `"disposable": true` inside that package's apps entry only when clearing it cannot remove downloads, permanent sessions or pairing. Shared cleanup still requires notices.
+
+### Mixed sessions
+
+Only after all executors support mixed sessions, set `mixed_runner` in the local preflight inventory to the absolute path of a trusted keeper adapter. Leave it unset to disable execution. Use the same lane names across machines. An offer alone never authorizes starting an emulator.
+
+With explicit authorization for this task, the available physical keeper can run `devq next --device redmi --mixed 7` to replace the unavailable TV. Check the returned physical device, simulated target and lane. The claim follows normal ranking and reserves both endpoints together. Run the usual session open, begin, end and close commands on the physical side. The adapter makes the simulated peer available through the named lane. Never address the missing hardware.
+
+The holder runs `mixed_runner lane <lane> <simulated-target> <attempt> <package>` with the locked physical ADB environment. The package may be empty. Acquire an exclusive lane lock, start the peer and emit one fresh JSON observation on stdout within 30 seconds, for example `{"device":"tcl","available":true,"automation":true}`. Include all required probe facts. Stay alive while connected. On stdin EOF, stop only this attempt, release the lock and exit successfully within ten seconds. Clean up and exit on disconnect. Fail closed on a competing owner or uncertain startup. Keep diagnostics and private data off stdout.
+
+Check the close report. A failed open returns the claim to the queue. After interruption, close and pause with progress before retrying. Never replay completed steps. To cancel, pause before cancelling. Use `--unstarted` only before session open. Finish done with distinct nonempty evidence objects such as `{"physical":{"login":true},"simulated":{"navigation":true}}`. The queue stamps the endpoints. Keep hardware checks in separate physical requests.
