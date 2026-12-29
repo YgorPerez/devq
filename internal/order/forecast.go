@@ -22,8 +22,8 @@ type Entry struct {
 // It plays the queue forward with the rules of Next, as if every estimate were
 // right and nothing else arrived. Those that need a device that is away come
 // last, without a place.
-func Forecast(requests []*request.Request, away map[string]string, now time.Time) []Entry {
-	entries := forecast(Within(requests, away), now, away)
+func Forecast(requests []*request.Request, away map[string]string, now time.Time, allowBackfill bool) []Entry {
+	entries := forecast(Within(requests, away), now, away, allowBackfill)
 	for _, r := range ranking(now).ranked(requests) {
 		if why := Missing(r, away); why != "" {
 			entries = append(entries, Entry{Request: r, Why: why})
@@ -32,7 +32,7 @@ func Forecast(requests []*request.Request, away map[string]string, now time.Time
 	return entries
 }
 
-func forecast(requests []*request.Request, now time.Time, away map[string]string) []Entry {
+func forecast(requests []*request.Request, now time.Time, away map[string]string, allowBackfill bool) []Entry {
 	var entries []Entry
 	real := map[int]*request.Request{}
 	var played []*request.Request // copies, which the play changes
@@ -64,7 +64,7 @@ func forecast(requests []*request.Request, now time.Time, away map[string]string
 	places := map[string]int{}
 	for {
 		for _, name := range device.Names() {
-			b, err := Next(played, name, away, now)
+			b, err := Next(played, name, away, now, allowBackfill)
 			if err != nil {
 				continue
 			}

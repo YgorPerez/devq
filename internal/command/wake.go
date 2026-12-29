@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/YgorPerez/devq/internal/order"
+	"github.com/YgorPerez/devq/internal/preflight"
 	"github.com/YgorPerez/devq/internal/request"
 	"github.com/YgorPerez/devq/internal/session"
 	"github.com/YgorPerez/devq/internal/store"
@@ -31,6 +32,7 @@ type looked struct {
 
 // wakeKeepers wakes the keeper of each device that has work and nobody at work.
 func (w *watcher) wakeKeepers(o *opened, q *store.Queue) {
+	before := maps.Clone(w.state.Recovery)
 	off := q.OffAt(o.now)
 	w.lookForAway(q, off)
 	for { // a device found out of reach may change what goes next on the others
@@ -41,6 +43,9 @@ func (w *watcher) wakeKeepers(o *opened, q *store.Queue) {
 		if len(w.state.Away) == before {
 			break
 		}
+	}
+	if err := w.recordConnections(o, before); err != nil {
+		w.log.printf("cannot record connection metrics: %v", err)
 	}
 	for _, name := range slices.Sorted(maps.Keys(w.state.Away)) {
 		if w.primary() { // the standby is often away from home
@@ -146,15 +151,16 @@ func (w *watcher) keeper(o *opened, q *store.Queue, name string) {
 		}
 		return false
 	})
-	eligible, blocked, err := eligibleFor(candidates, name, o.now)
+	inv, err := preflight.Load()
 	if err != nil {
 		w.log.printf("cannot check prerequisites on %s: %v", name, err)
 		return
 	}
+	batch, blocked, err := nextBatch(inv, candidates, name, (&queue{q, o.now}).away(w.state.Away), o.now)
 	for _, reason := range blocked {
 		w.log.printf("Skipping a claim on %s: %v", name, reason)
 	}
-	batch, err := order.Next(eligible, name, (&queue{q, o.now}).away(w.state.Away), o.now)
+
 	if err != nil { // nothing to do now, so a keeper that did nothing was right
 		if errors.Is(err, order.ErrHeld) {
 			// Probe only the idle half. Losing it releases the other device.

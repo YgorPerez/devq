@@ -243,3 +243,20 @@ func TestKeeperPair(t *testing.T) {
 		}
 	}
 }
+
+func TestRollbackReadiness(t *testing.T) {
+	t.Parallel()
+	w := devqtest.New(t)
+	m := w.Machine("WIN")
+	queue(t, m, nil)
+	m.OK("rollback-check")
+	evidence(t, m, nil, true)
+	id := queue(t, m, fields{"requirements": fields{"hardware": "tv"}})
+	m.OK("cancel", id)
+	head := w.Head()
+	refused(t, m.Run("rollback-check"), 1, "request 2", "requirements", "compatible recovery build")
+	if w.Head() != head {
+		t.Fatal("rollback check changed the queue")
+	}
+	contains(t, m.OK("show", id, "--raw"), "requirements", "cancelled")
+}

@@ -3,6 +3,7 @@ package command
 import (
 	"crypto/sha256"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -154,8 +155,16 @@ func stage(e env, args []string) error {
 		return err
 	}
 	name := pos[1]
-	if !slices.Contains([]string{"readiness", "measurement", "recovery", "restoration"}, name) {
+	if !slices.Contains([]string{"readiness", "measurement", "recovery", "restoration", "installation"}, name) {
 		return usageError("unknown stage")
+	}
+	reason := "reported"
+	if name == "installation" {
+		if *outcome != "matched" && *outcome != "mismatched" {
+			return usageError("installation requires --outcome matched or mismatched")
+		}
+		reason = *outcome
+		*outcome = ""
 	}
 	if *outcome != "" && (name != "restoration" || (*outcome != "verified" && *outcome != "unverified")) {
 		return usageError("only restoration accepts --outcome verified or unverified")
@@ -177,8 +186,48 @@ func stage(e env, args []string) error {
 			return err
 		}
 		last := q.latest(r)
-		if last.Stage != name || last.Restoration != *outcome || last.At.Before(r.Run.StartedAt) {
-			q.record(r, name, "reported", "keeper", *outcome)
+		if last.Stage != name || (name == "installation" && last.Reason != reason) || last.Restoration != *outcome || last.At.Before(r.Run.StartedAt) {
+			q.record(r, name, reason, "keeper", *outcome)
+		}
+		return nil
+	})
+}
+
+// One observation per probe, independent of how many requests need the device.
+func (w *watcher) recordConnections(o *opened, before map[string]store.Incident) error {
+	after := w.state.Recovery
+	if maps.Equal(before, after) {
+		return nil
+	}
+	role := "primary"
+	if !w.primary() {
+		role = "standby"
+	}
+	return o.store.Change("Record connection checks", o.now, func(q *store.Queue) error {
+		for _, name := range device.Names() {
+			prev, current := before[name], after[name]
+			if prev == current {
+				continue
+			}
+			reason := current.Failure
+			id := current.ID
+			at := current.Checked
+			if id == "" {
+				id = prev.ID
+				at = o.now
+				reason = "no_longer_needed"
+				if l, ok := w.looks[name]; ok && l.err == nil && l.at.After(prev.Checked) {
+					reason = "reconnected"
+				}
+			}
+			if id == "" {
+				continue
+			}
+			hash := sha256.Sum256([]byte(id))
+			event := store.Event{ID: fmt.Sprintf("%x", hash[:12]), At: at, Target: name, Stage: "connection", Reason: reason, Role: role, Version: version()}
+			if !slices.Contains(q.Events, event) {
+				q.Events = append(q.Events, event)
+			}
 		}
 		return nil
 	})

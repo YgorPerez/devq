@@ -14,6 +14,7 @@ import (
 	"github.com/YgorPerez/devq/internal/clock"
 	"github.com/YgorPerez/devq/internal/device"
 	"github.com/YgorPerez/devq/internal/order"
+	"github.com/YgorPerez/devq/internal/preflight"
 	"github.com/YgorPerez/devq/internal/request"
 	"github.com/YgorPerez/devq/internal/store"
 )
@@ -93,7 +94,11 @@ func list(e env, args []string) error {
 	incidents := map[string]store.Incident{}
 	away := q.away(o.awayNow(incidents))
 	holds := order.Holds(q.Requests, away, q.now)
-	shown := order.Forecast(q.Requests, away, q.now)
+	inv, err := preflight.Load()
+	if err != nil {
+		return err
+	}
+	shown := order.Forecast(q.Requests, away, q.now, inv.Enabled)
 	if *all {
 		for _, r := range q.Requests {
 			if r.State.Closed() {
@@ -172,7 +177,11 @@ func inspect(e env, args []string, onlyWait bool) error {
 	if !r.State.Closed() {
 		away = q.away(o.awayNow(incidents))
 		hold = order.Holds(q.Requests, away, q.now)[id]
-		for _, row := range order.Forecast(q.Requests, away, q.now) {
+		inv, err := preflight.Load()
+		if err != nil {
+			return err
+		}
+		for _, row := range order.Forecast(q.Requests, away, q.now, inv.Enabled) {
 			if row.ID == id {
 				entry = row
 				break

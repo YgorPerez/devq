@@ -69,7 +69,7 @@ func TestThePlaybookNamesOnlyCommandsThatExist(t *testing.T) {
 	for _, call := range regexp.MustCompile(`devq ((?:session )?[a-z][a-z-]*)`).FindAllStringSubmatch(playbook, -1) {
 		named[call[1]] = true
 		what := strings.TrimPrefix(call[1], "session ")
-		if what == call[1] && what != "help" && !strings.Contains(commands, "\n  devq "+what+" ") {
+		if what == call[1] && what != "help" && !strings.Contains(commands, "\n  devq "+what+" ") && !strings.Contains(commands, "\n  devq "+what+"\n") {
 			t.Errorf("there is no devq %s", call[1])
 		}
 		if what != call[1] && !regexp.MustCompile(`(\| |devq session )`+what+` <`).MatchString(commands) {

@@ -45,7 +45,7 @@ var ErrHeld = errors.New("held for request")
 
 // Next returns the batch the keeper of that device should claim, or why there
 // is none.
-func Next(requests []*request.Request, device string, away map[string]string, now time.Time) (*Batch, error) {
+func Next(requests []*request.Request, device string, away map[string]string, now time.Time, allowBackfill bool) (*Batch, error) {
 	if why, unavailable := away[device]; unavailable {
 		return nil, fmt.Errorf("%s is %s", device, why)
 	}
@@ -65,7 +65,7 @@ func Next(requests []*request.Request, device string, away map[string]string, no
 		}
 		view = append(view, r)
 	}
-	b, err := ranking(now).next(view, device)
+	b, err := ranking(now).next(view, device, allowBackfill)
 	if err != nil {
 		return nil, err
 	}
@@ -101,7 +101,7 @@ func (b *Batch) bind() {
 	}
 }
 
-func (at ranking) next(requests []*request.Request, device string) (*Batch, error) {
+func (at ranking) next(requests []*request.Request, device string, allowBackfill bool) (*Batch, error) {
 	places := at.assign(requests)
 	p, taken := places[device]
 	switch {
@@ -110,8 +110,10 @@ func (at ranking) next(requests []*request.Request, device string) (*Batch, erro
 	case p.use == runs:
 		return nil, busy(p.by, device)
 	case p.use == held:
-		if b := at.backfill(requests, device, p.by); b != nil {
-			return b, nil
+		if allowBackfill {
+			if b := at.backfill(requests, device, p.by); b != nil {
+				return b, nil
+			}
 		}
 		return nil, fmt.Errorf("%s is %w %d, which goes first: %v", device, ErrHeld, p.by.ID, whyBlocked(p.by, places))
 	case p.by.KeeperDevice() != device:

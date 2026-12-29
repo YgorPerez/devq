@@ -44,15 +44,16 @@ func init() {
 		{"validate", "<request.json | -> [--file path]...", "check a request and its files offline", validate},
 		{"submit", "<request.json | -> [--file path]...", "queue a request; prints its id. --file sends an APK, a script or a .zip of scripts along", submit},
 		{"list", "[--device name] [--all] [--json]", "show the open requests in the order they run and why, or all of them", list},
-		{"stage", "<id> <readiness | measurement | recovery | restoration> [--outcome verified|unverified] [--keeper name] [--machine name]", "for keepers: mark the start of a stage or report restoration", stage},
-		{"metrics", "[--events]", "print 30 days of per-target metrics as JSON, optionally including sanitized events", metrics},
+		{"stage", "<id> <readiness | installation | measurement | recovery | restoration> [--outcome matched|mismatched|verified|unverified] [--keeper name] [--machine name]", "for keepers: mark the start of a stage or report restoration", stage},
+		{"rollback-check", "", "check every queue record for legacy reader compatibility", rollbackCheck},
+		{"metrics", "[--events] [--compare-days 7]", "print 30 days of per-target metrics as JSON, optionally including sanitized events", metrics},
 		{"explain", "<id>", "explain the request's current stage, evidence and next step as JSON", explain},
 		{"show", "<id> [--raw]", "print one request with wait evidence as JSON; --raw gives just the stored request", show},
 		{"cancel", "<id> [--reason text]", "withdraw a request that is not running", cancel},
 		{"history", "<id>... [--after cursor]", "print retained transitions as JSON", history},
 		{"wait", "<id>... [--events] [--after cursor] [--notify requester-thread] [--every 20s] [--limit 2h]", "wait for all results as JSON, or stream one event per line with --events, --after or --notify\n      first nonzero outcome in argument order: 0 done, 10 failed, 11 returned, 12 cancelled,\n      13 the limit passed, 14 the tests passed but the release did not reach both channels", wait},
 		{"next", "--device <name> [--retry cursor] [--keeper name] [--machine name]", "for keepers: claim the next batch and print it as JSON, in the order to run it\n      --retry requires the first request's latest safe pause checkpoint\n      exit code 4 when there is none to run now", next},
-		{"finish", "<id> <done | failed | returned> [--reason text] [--result file | -] [--release] [--send path]... [--keeper name] [--machine name]",
+		{"finish", "<id> <done | failed | returned> [--reason text] [--return-class avoidable|unavoidable] [--result file | -] [--release] [--send path]... [--keeper name] [--machine name]",
 			"for keepers: close a claimed request; done needs a result, a JSON object,\n      failed and returned need a reason. --send gives the requester a recording or a log,\n      which the result calls file-1.mp4, file-2.txt and so on.\n      --release says that every device test passed, and starts the release the request asks for", finish},
 		{"renew", "<id> [--minutes 15] [--keeper name] [--machine name]",
 			"for keepers: renew the current ID and retained batch for that many minutes from now;\n      check pause_at, pause_due and released IDs before starting another run", renew},
@@ -76,7 +77,7 @@ func init() {
 
 // ownGuard are the commands that look at the guard themselves, or only say how
 // it is.
-var ownGuard = []string{"plan", "capabilities", "validate", "guard", "watch", "install", "uninstall", "doctor"}
+var ownGuard = []string{"rollback-check", "plan", "capabilities", "validate", "guard", "watch", "install", "uninstall", "doctor"}
 
 // exitError ends devq with a chosen code. An empty message prints nothing.
 type exitError struct {

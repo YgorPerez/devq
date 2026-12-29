@@ -12,26 +12,7 @@ Before the first installation or migration from a legacy build, supply private s
 {"devices":{"firestick":{"ip":"10.0.0.2"},"redmi":{"ip":"100.64.0.3","serial":"EXAMPLE123"},"tcl":{"ip":"10.0.0.4"}}}
 ```
 
-CI builds `devq` from each push to `main` and puts it, with its SHA-256, in a release named `build-<n>`. The newest one is the one to take. The private operations repository holds request attachments in its own `files` release.
-
-On Windows, in PowerShell:
-
-```powershell
-$dir = (New-Item -ItemType Directory "$env:TEMP\devq-$(Get-Random)").FullName
-gh release download -R YgorPerez/devq -p devq-windows-amd64.exe -p SHA256SUMS -D $dir
-$sum = ((Get-Content "$dir\SHA256SUMS") -match 'windows').Split(' ')[0]
-if ((Get-FileHash "$dir\devq-windows-amd64.exe").Hash -ne $sum) { throw 'the download is damaged' }
-& "$dir\devq-windows-amd64.exe" install --role requester --settings devices-private.json
-```
-
-On Linux:
-
-```sh
-dir=$(mktemp -d)
-gh release download -R YgorPerez/devq -p devq-linux-amd64 -p SHA256SUMS -D "$dir"
-(cd "$dir" && sha256sum --check --ignore-missing SHA256SUMS) && chmod +x "$dir/devq-linux-amd64" &&
-  "$dir/devq-linux-amd64" install --role standby --standby-for WIN-EXAMPLE0001 --settings keepers.json
-```
+Follow the [staged rollout and reversal checklist](ROLLOUT.md). Obtain an approved, checksum-verified binary and migration tool from the public `YgorPerez/devq` release. Keep the queue branch and the `files` release in private `YgorPerez/device-queue`. Never publish local configuration. For an existing host, preserve its role and settings. The options below describe initial provisioning.
 
 | Role | What it gets |
 | --- | --- |
@@ -49,7 +30,7 @@ gh release download -R YgorPerez/devq -p devq-linux-amd64 -p SHA256SUMS -D "$dir
 
 For the second Fire Stick set `devices.firestick2.ip` to its private IPv4 address without a port, plus its own serial and model on all three machines. Add a separate `firestick2` keeper on the primary and standby. Upgrade all machines before submitting `tv` or `firetv` requests. See `devq help request` for shared and pinned tests.
 
-**Update:** run the same download, then `install` without any options. The role and settings stay. New programs take the old ones' names while those still run: an open session, a running `adb`, a release and their tests go on undisturbed. The watcher ends after its pass and a new one starts. Run `install` again after you change `watch.json`. If it fails halfway, repeat it.
+**Update:** after the backup and migration checks, run the verified binary with `install` without any options. The role and settings stay. New programs take the old ones' names while those still run: an open session, a running `adb`, a release and their tests go on undisturbed. The watcher ends after its pass and a new one starts. Run `install` again after you change `watch.json`. If a stage fails, stop and follow the reversal checklist.
 
 **PATH:** `devq` goes to `~/.local/bin`. On Windows that folder is added to the user's PATH if it is missing, which programs see after the next sign-in. A T3 server whose PATH is fixed in a script keeps that PATH: use `--bin` with a folder that is already on it. The guard's refusal and the message to a keeper give the full path wherever the name alone does not work or cannot be checked.
 
@@ -67,6 +48,8 @@ devq uninstall          # refuses while a session is open or a release runs; kee
 The standby reports whether it is waiting or serving. A serving watcher reports its last sign of life. For running requests held here, the doctor shows the lease deadline and the last renewal that extended it, in UTC. A new claim has no known renewal. If the local queue is behind, wait for the next watcher pass and check again. Run the doctor from an agent of each T3 server on the machine, because each has its own PATH.
 
 ## Use
+
+For cross-project instructions, see [client integration](ROLLOUT.md#client-integration). Keep all four devices behind the guard on every client.
 
 `devq help request` tells an agent how to write a request, with an example of each kind. `devq help keeper` is the keeper's playbook. Both texts are in `internal/command/help`; a test submits each example.
 
@@ -125,6 +108,8 @@ Keepers can use `devq next --device tcl --retry <pause-cursor>` to claim only if
 `reserved_request_seconds` counts each claimed request until release, pause or completion, including unstarted batch members. Compare it with `stage_seconds.measurement`, which counts only intervals the keeper marked as measurement. Two requests reserved together for 73 minutes contribute 8,760 request-seconds, even if only one measured for 3,600 seconds.
 
 `devq metrics --events` includes operational codes and opaque request IDs. The active window excludes events at least 30 days old. Queue writes prune the separate metrics file. Existing Git history and operational requests remain intact. Keep the queue repository private.
+
+Compare cohorts with `devq metrics --compare-days 7`. See [collection and interpretation](ROLLOUT.md#measurement) for denominators and limits. Before any downgrade run `devq rollback-check` with the current binary.
 
 A keeper works like this:
 
@@ -248,7 +233,7 @@ Name `node` itself in `command`, since `devq` can end only the program it starte
 
 - **Batch:** requests with the same build, setup and devices join the first one. While others wait, the batch must fit in 30 minutes. Renew the current ID at 30 minutes from claim and at safe boundaries thereafter. If competition arrives even after the deadline, `renew` and `finish` put unstarted members back. Check `released` on renewal and skip those IDs. With `pause_due`, checkpoint at the next safe boundary before starting another run. Human use always takes priority, even during an unbroken measurement.
 - **Passed over:** a block started on one of the request's devices without it, and held a request that arrived later or ranks behind it. It counts once per block.
-- **Two devices:** both are claimed in one write, by the TCL's keeper if the TCL takes part, otherwise by the first device's. After two passes, a free device is held until the other one is free too.
+- **Two devices:** both are claimed in one write, by the TCL's keeper if the TCL takes part, otherwise by the first device's. After two passes or ten minutes of waiting, protect the pair. Once preflight is enabled, a pausable single may fill the gap only within a reliable forecast and restoration margin.
 
 | Exit code | Meaning |
 | --- | --- |

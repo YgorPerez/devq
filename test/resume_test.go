@@ -81,6 +81,7 @@ func TestNoticeReceipts(t *testing.T) {
 	if len(m.Messages()) != 3 || len(m.Alerts()) != 1 || strings.Contains(m.Messages()[2].Message, "private-marker") {
 		t.Fatal(m.Messages())
 	}
+	contains(t, m.OK("metrics"), `"notices": 3`, `"owner_notices": 1`)
 }
 
 func TestRetryCheckpoint(t *testing.T) {

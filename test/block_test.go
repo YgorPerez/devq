@@ -334,8 +334,11 @@ func TestPairBackfillEndsBeforeForecast(t *testing.T) {
 		alone("fits", 5, nil),
 	)
 	want(t, "busy", claim(t, m, "redmi"), "1")
+	refused(t, m.Run("next", "--device", "tcl"), 4, "held for request 2")
+	evidence(t, m, nil, true)
 	b := object(t, m.OK("next", "--device", "tcl"))
 	want(t, "only safe backfill", ids(t, b), "5")
+	refused(t, m.Run("rollback-check"), 1, "request 5", "backfill_for")
 	want(t, "deadline", fmt.Sprint(b["pause_at"]), "2026-12-28T12:05:00Z")
 	renewed := object(t, m.OK("renew", "5", "--minutes", "60"))
 	want(t, "hard cap", fmt.Sprint(renewed["lease_until"]), "2026-12-28T12:05:00Z")
@@ -366,6 +369,7 @@ func TestPairEarlyReleaseRestoresBackfillBeforeClaim(t *testing.T) {
 	d := w.Device("tcl")
 	d.Set("settings/global/rate", "30")
 	m, other := w.Machine("WIN"), w.Machine("BUILD-PC")
+	evidence(t, m, nil, true)
 	prepare(t, w,
 		alone("busy", 10, fields{"device": "redmi", "passed": 2}),
 		alone("pair", 5, fields{"second_device": "redmi", "passed": 2}),
@@ -391,10 +395,12 @@ func TestPairWaitRestartsAtPause(t *testing.T) {
 	t.Parallel()
 	w := devqtest.New(t)
 	m := w.Machine("WIN")
+	evidence(t, m, nil, true)
 	prepare(t, w, alone("pair", 40, fields{"second_device": "redmi"}), alone("single", 5, nil))
 	want(t, "first", claim(t, m, "tcl"), "1")
 	w.Now = w.Now.Add(30 * time.Minute)
 	m.OKInput(partial, "pause", "1", "--progress", "-")
+	refused(t, m.Run("rollback-check"), 1, "waiting_since")
 	want(t, "waiting single", claim(t, m, "tcl"), "2")
 }
 
@@ -403,6 +409,7 @@ func TestPairForecastChangeStopsSessionCommands(t *testing.T) {
 	w := devqtest.New(t)
 	d := w.Device("tcl")
 	m, other := w.Machine("WIN"), w.Machine("BUILD-PC")
+	evidence(t, m, nil, true)
 	prepare(t, w,
 		alone("busy", 10, fields{"device": "redmi", "passed": 2}),
 		alone("pair", 5, fields{"second_device": "redmi", "passed": 2}),
@@ -431,6 +438,7 @@ func TestBackfillPauseRestoresBeforeRelease(t *testing.T) {
 	d := w.Device("tcl")
 	d.Set("settings/global/rate", "30")
 	m := w.Machine("WIN")
+	evidence(t, m, nil, true)
 	prepare(t, w,
 		alone("busy", 10, fields{"device": "redmi", "passed": 2}),
 		alone("pair", 5, fields{"second_device": "redmi", "passed": 2}),
@@ -448,6 +456,7 @@ func TestBackfillDeadlinePersistsWhilePairStillWaits(t *testing.T) {
 	t.Parallel()
 	w := devqtest.New(t)
 	m := w.Machine("WIN")
+	evidence(t, m, nil, true)
 	prepare(t, w,
 		alone("busy", 6, fields{"device": "redmi", "passed": 2}),
 		alone("pair", 5, fields{"second_device": "redmi", "passed": 2}),
@@ -459,4 +468,17 @@ func TestBackfillDeadlinePersistsWhilePairStillWaits(t *testing.T) {
 	refused(t, m.Run("next", "--device", "tcl"), 4, "held for request 2")
 	want(t, "deadline", fmt.Sprint(show(t, m, "3")["state"]), "paused")
 	refused(t, m.Run("renew", "3"), 1, "paused")
+}
+
+func TestLegacyPairPause(t *testing.T) {
+	t.Parallel()
+	w := devqtest.New(t)
+	m := w.Machine("WIN")
+	id := queue(t, m, fields{"second_device": "redmi"})
+	claim(t, m, "tcl")
+	m.OKInput(partial, "pause", id, "--progress", "-")
+	raw := object(t, m.OK("show", id, "--raw"))
+	if raw["waiting_since"] != nil || raw["state"] != "paused" {
+		t.Fatal(raw)
+	}
 }

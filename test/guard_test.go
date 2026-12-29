@@ -471,6 +471,8 @@ func TestAnyCommandPutsTheGuardBackOnARequester(t *testing.T) {
 	p.check("1", true)
 
 	p.w.PutADB(p.adb, "2") // the SDK's update
+	m.OK("rollback-check")
+	p.check("2", false)
 	r := m.Run("list")
 	if r.Code != 0 || strings.TrimSpace(r.Stdout) != "The queue is empty." {
 		t.Errorf("exit %d, stdout %q", r.Code, r.Stdout)

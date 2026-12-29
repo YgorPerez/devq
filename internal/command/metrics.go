@@ -26,17 +26,27 @@ func (d *distribution) summarize() {
 }
 
 type targetMetrics struct {
-	Open        int              `json:"open"`
-	Closed      int              `json:"closed"`
-	Failed      int              `json:"failed"`
-	Returned    int              `json:"returned"`
-	Cancelled   int              `json:"cancelled"`
-	Missing     int              `json:"missing_measurement"`
-	Claim       distribution     `json:"first_claim"`
-	Measurement distribution     `json:"first_measurement"`
-	Reserved    int64            `json:"reserved_request_seconds"`
-	Seconds     map[string]int64 `json:"stage_seconds"`
-	Reasons     map[string]int64 `json:"reason_seconds"`
+	Classified   int              `json:"classified_returns"`
+	Avoidable    int              `json:"avoidable_returns"`
+	Checks       int              `json:"installation_checks"`
+	Mismatches   int              `json:"mismatched_installations"`
+	Notices      int              `json:"notices"`
+	OwnerNotices int              `json:"owner_notices"`
+	Incidents    int              `json:"incidents"`
+	Repeats      int              `json:"incident_repeats"`
+	Recoveries   int              `json:"recoveries"`
+	Offline      map[string]int64 `json:"connection_seconds,omitempty"`
+	Open         int              `json:"open"`
+	Closed       int              `json:"closed"`
+	Failed       int              `json:"failed"`
+	Returned     int              `json:"returned"`
+	Cancelled    int              `json:"cancelled"`
+	Missing      int              `json:"missing_measurement"`
+	Claim        distribution     `json:"first_claim"`
+	Measurement  distribution     `json:"first_measurement"`
+	Reserved     int64            `json:"reserved_request_seconds"`
+	Seconds      map[string]int64 `json:"stage_seconds"`
+	Reasons      map[string]int64 `json:"reason_seconds"`
 }
 
 func (m *targetMetrics) add(r *request.Request, events []store.Event, now time.Time) {
@@ -77,6 +87,17 @@ func (m *targetMetrics) add(r *request.Request, events []store.Event, now time.T
 		// Count each reserved member, including those that never measured.
 		// A standby's interrupted recovery event is already back in the queue.
 		switch event.Reason {
+		case "avoidable", "unavoidable":
+			m.Classified++
+			if event.Reason == "avoidable" {
+				m.Avoidable++
+			}
+		case "matched", "mismatched":
+			m.Checks++
+			if event.Reason == "mismatched" {
+				m.Mismatches++
+			}
+			fallthrough
 		case "claimed", "reported", "renewed":
 			m.Reserved += seconds
 		}
@@ -90,9 +111,13 @@ func (m *targetMetrics) add(r *request.Request, events []store.Event, now time.T
 
 func metrics(e env, args []string) error {
 	flags := newFlags()
+	days := flags.Int("compare-days", 0, "")
 	include := flags.Bool("events", false, "")
 	if _, err := parse(flags, args); err != nil {
 		return err
+	}
+	if *days < 0 || *days > 15 {
+		return usageError("--compare-days must be between 0 and 15")
 	}
 	o, err := openQueue(e)
 	if err != nil {
@@ -102,27 +127,91 @@ func metrics(e env, args []string) error {
 	if err != nil {
 		return err
 	}
+	rows, err := updates(q.Queue, q.Requests, "")
+	if err != nil {
+		return err
+	}
+	notices := map[int]int{}
+	owners := map[int]int{}
+	for _, row := range rows {
+		if q.Sent[row.Cursor+"-requester"] {
+			notices[row.RequestID]++
+		}
+		if q.Sent[row.Cursor+"-owner"] {
+			owners[row.RequestID]++
+		}
+	}
 	grouped := map[string][]store.Event{}
 	for _, event := range q.Events {
 		grouped[event.ID] = append(grouped[event.ID], event)
 	}
-	targets := map[string]*targetMetrics{}
-	for _, r := range q.Requests {
-		events := grouped[eventID(r)]
-		if r.State.Closed() && len(events) == 0 && (r.ClosedAt == nil || !r.ClosedAt.After(q.now.Add(-30*24*time.Hour))) {
-			continue
+	// Follow each submission or incident cohort to the current observation time.
+	summarize := func(start, end time.Time) map[string]*targetMetrics {
+		targets := map[string]*targetMetrics{}
+		for _, r := range q.Requests {
+			if !start.IsZero() && (!r.SubmittedAt.After(start) || r.SubmittedAt.After(end)) {
+				continue
+			}
+			events := grouped[eventID(r)]
+			if r.State.Closed() && len(events) == 0 && (r.ClosedAt == nil || !r.ClosedAt.After(q.now.Add(-30*24*time.Hour))) {
+				continue
+			}
+			name := metricTarget(r)
+			if targets[name] == nil {
+				targets[name] = &targetMetrics{Seconds: map[string]int64{}, Reasons: map[string]int64{}}
+			}
+			targets[name].add(r, events, q.now)
+			targets[name].Notices += notices[r.ID] + owners[r.ID]
+			targets[name].OwnerNotices += owners[r.ID]
 		}
-		name := metricTarget(r)
-		if targets[name] == nil {
-			targets[name] = &targetMetrics{Seconds: map[string]int64{}, Reasons: map[string]int64{}}
+		for _, events := range grouped {
+			if events[0].Stage != "connection" {
+				continue
+			}
+			if !start.IsZero() && (!events[0].At.After(start) || events[0].At.After(end)) {
+				continue
+			}
+			name := events[0].Target
+			if targets[name] == nil {
+				targets[name] = &targetMetrics{Seconds: map[string]int64{}, Reasons: map[string]int64{}}
+			}
+			m := targets[name]
+			if m.Offline == nil {
+				m.Offline = map[string]int64{}
+			}
+			for i, event := range events {
+				if event.Reason == "reconnected" {
+					m.Recoveries++
+					continue
+				}
+				if event.Reason == "no_longer_needed" {
+					continue
+				}
+				if i == 0 {
+					m.Incidents++
+				} else {
+					m.Repeats++
+				}
+				until := q.now
+				if i+1 < len(events) {
+					until = events[i+1].At
+				}
+				m.Offline[event.Reason] += max(0, int64(until.Sub(event.At)/time.Second))
+			}
 		}
-		targets[name].add(r, events, q.now)
+		for _, m := range targets {
+			m.Claim.summarize()
+			m.Measurement.summarize()
+		}
+		return targets
 	}
-	for _, m := range targets {
-		m.Claim.summarize()
-		m.Measurement.summarize()
-	}
+	targets := summarize(time.Time{}, q.now)
 	result := map[string]any{"window_days": 30, "targets": targets}
+	if *days > 0 {
+		span := time.Duration(*days) * 24 * time.Hour
+		mid := q.now.Add(-span)
+		result["comparison"] = map[string]any{"days": *days, "as_of": q.now, "version": version(), "previous": summarize(mid.Add(-span), mid), "current": summarize(mid, q.now)}
+	}
 	if *include {
 		result["events"] = append([]store.Event{}, q.Events...)
 	}

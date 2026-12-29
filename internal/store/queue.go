@@ -20,6 +20,7 @@ const requestDir = "requests/"
 
 // Queue is every request at one moment.
 type Queue struct {
+	Sent     map[string]bool // acknowledged notice receipts by cursor and role
 	Grants   map[string]Grant
 	Events   []Event
 	Requests []*request.Request // by id, which is the order of arrival
@@ -119,7 +120,11 @@ func parse(files Files) (*Queue, error) {
 			return nil, fmt.Errorf("read %s: %w", eventFile, err)
 		}
 	}
+	q.Sent = map[string]bool{}
 	for name, data := range files {
+		if cursor, ok := strings.CutPrefix(name, "receipts/"); ok && string(data) == "sent" {
+			q.Sent[cursor] = true
+		}
 		if !strings.HasPrefix(name, requestDir) {
 			continue
 		}
@@ -195,4 +200,41 @@ func (q *Queue) Add(spec request.Spec, now time.Time) *request.Request {
 	r := request.New(q.last, spec, now)
 	q.Requests = append(q.Requests, r)
 	return r
+}
+
+// LegacyProblems checks a single snapshot, including closed requests.
+func (s *Store) LegacyProblems() ([]error, error) {
+	files, err := s.Read()
+	if err != nil {
+		return nil, err
+	}
+	q, err := parse(files)
+	if err != nil {
+		return nil, err
+	}
+	problems := q.Broken()
+	for _, r := range q.Requests {
+		var raw struct {
+			Requirements json.RawMessage
+			Waiting      json.RawMessage `json:"waiting_since"`
+			Run          struct {
+				Backfill json.RawMessage `json:"backfill_for"`
+			}
+		}
+		if err := json.Unmarshal(files[fileOf(r.ID)], &raw); err != nil {
+			return nil, fmt.Errorf("request %d: %w", r.ID, err)
+		}
+		for _, field := range []struct {
+			name  string
+			value json.RawMessage
+		}{{"requirements", raw.Requirements}, {"waiting_since", raw.Waiting}, {"run.backfill_for", raw.Run.Backfill}} {
+			if field.value != nil {
+				problems = append(problems, fmt.Errorf("request %d (%s) contains %s", r.ID, r.State, field.name))
+			}
+		}
+		if r.Mixed != nil {
+			problems = append(problems, fmt.Errorf("request %d has an active mixed reservation", r.ID))
+		}
+	}
+	return problems, nil
 }

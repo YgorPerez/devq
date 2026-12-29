@@ -96,6 +96,7 @@ func TestConnectionRetriesSurviveRestart(t *testing.T) {
 	v.Kill()
 	win.Watch()
 	want(t, "pending wake", win.Wakes("tcl"), 1)
+	contains(t, win.OK("metrics", "--events"), `"incidents": 1`, `"incident_repeats": 4`, `"recoveries": 1`, `"route": 1020`, `"reason": "reconnected"`)
 	want(t, "first still queued", claim(t, win, "tcl"), id)
 }
 

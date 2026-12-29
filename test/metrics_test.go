@@ -106,3 +106,46 @@ func TestHeldPairAndPausedMeasurement(t *testing.T) {
 		t.Fatal(pair)
 	}
 }
+
+func TestInstallationMetrics(t *testing.T) {
+	t.Parallel()
+	w := devqtest.New(t)
+	m := w.Machine("WIN")
+	id := queue(t, m, nil)
+	claim(t, m, "tcl")
+	refused(t, m.Run("stage", id, "installation", "--outcome", "free-text"), 2)
+	m.OK("stage", id, "installation", "--outcome", "mismatched")
+	m.OK("stage", id, "installation", "--outcome", "mismatched")
+	refused(t, m.Run("finish", id, "failed", "--reason", "x", "--return-class", "avoidable"), 2)
+	m.OK("finish", id, "returned", "--reason", "private-marker", "--return-class", "avoidable")
+	contains(t, m.OK("metrics"), `"classified_returns": 1`, `"avoidable_returns": 1`, `"installation_checks": 1`, `"mismatched_installations": 1`, `"missing_measurement": 1`)
+}
+
+func TestCompareMetricsAndPruneOnWrite(t *testing.T) {
+	t.Parallel()
+	w := devqtest.New(t)
+	m := w.Machine("WIN")
+	start := w.Now
+	id := queue(t, m, nil)
+	claim(t, m, "tcl")
+	m.OK("finish", id, "returned", "--reason", "private-marker")
+	w.Now = start.Add(7 * 24 * time.Hour)
+	queue(t, m, nil)
+	w.Now = w.Now.Add(time.Hour)
+	refused(t, m.Run("metrics", "--compare-days", "16"), 2, "15")
+	out := object(t, m.OK("metrics", "--compare-days", "7"))
+	comparison := out["comparison"].(map[string]any)
+	for period, want := range map[string]float64{"previous": 1, "current": 0} {
+		tv := comparison[period].(map[string]any)["tcl"].(map[string]any)
+		if tv["returned"] != want || tv["open"] != 1-want {
+			t.Fatal(tv)
+		}
+	}
+	w.Now = start.Add(30 * 24 * time.Hour)
+	queue(t, m, nil)
+	w.Now = w.Now.Add(-time.Second)
+	if strings.Contains(m.OK("metrics", "--events"), "2026-12-28T12:00:00Z") {
+		t.Fatal("expired events survived queue write")
+	}
+	contains(t, m.OK("show", id, "--raw"), "private-marker")
+}

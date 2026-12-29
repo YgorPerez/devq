@@ -14,6 +14,12 @@ devq fetch 7                            # its recordings and logs
 
 On a machine with T3 watcher settings, add `--notify <requester-thread>` to send actionable updates. Keep that thread ID private. Start before publication and resume with the same flag after a restart. The waiter handles release notices for subscribed requests. If delivery is uncertain, check the thread before acting.
 
+## From any client
+
+Use the installed CLI from each project and T3 server. Choose `redmi` for a phone, `tcl` for the panel, or `firestick` and `firestick2` for a specific stick. Never connect directly, start a fallback emulator without task authorization or bypass a keeper. If the Redmi is unreachable, report it and obtain permission before switching phones. For a connection incident, follow `devq explain 7`, wait for the serving keeper to retry and keep the same ID. Send a direct release for stale human activity only when clear. A new interaction always stops work.
+
+Keep `preflight.json` disabled until the operator verifies every reader and executor. During upgrades use legacy requests only when they fully express the test. Defer work requiring stronger constraints. Never strip requirements to make an old reader accept a test.
+
 ## Check locally before uploading
 
 Run `devq validate test.json --file app.apk` to check the request, attachments, APK digest, package, version code and signature. Attach the actual APK even if another request already uploaded it. Put Android SDK Build Tools (`aapt` and `apksigner`) on PATH. Validation prints the identity and target checks as JSON. Exit 2 means the request or its files need correction. Only submit checks remote references such as `follows`.

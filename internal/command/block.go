@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/YgorPerez/devq/internal/order"
+	"github.com/YgorPerez/devq/internal/preflight"
 	"github.com/YgorPerez/devq/internal/request"
 )
 
@@ -81,7 +82,17 @@ func pause(e env, args []string) error {
 			if minutes == 0 {
 				minutes = max(1, r.Remaining()-int(q.now.Sub(r.Run.StartedAt)/time.Minute))
 			}
-			r.Pause(progress, minutes, q.now)
+			var waitingSince time.Time
+			if r.SecondDevice != "" {
+				inv, err := preflight.Load()
+				if err != nil {
+					return err
+				}
+				if inv.Enabled {
+					waitingSince = q.now
+				}
+			}
+			r.Pause(progress, minutes, waitingSince)
 			r.ResultFiles = append(r.ResultFiles, sending...)
 		} else {
 			mates = append(mates, r)

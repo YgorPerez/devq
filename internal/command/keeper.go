@@ -135,11 +135,11 @@ func next(e env, args []string) error {
 				return err
 			}
 		}
-		eligible, blocked, err := eligibleFor(q.Requests, *name, q.now)
+		inv, err := preflight.Load()
 		if err != nil {
 			return err
 		}
-		batch, err := order.Next(eligible, *name, away, q.now)
+		batch, blocked, err := nextBatch(inv, q.Requests, *name, away, q.now)
 		if err != nil {
 			for _, r := range q.Requests {
 				if why := order.Missing(r, away); why != "" && r.Open() && slices.Contains(r.Devices(), *name) {
@@ -208,6 +208,7 @@ func (q *queue) checkRetry(r *request.Request, cursor string) error {
 func finish(e env, args []string) error {
 	flags := newFlags()
 	reason := flags.String("reason", "", "")
+	classification := flags.String("return-class", "", "")
 	resultFile := flags.String("result", "", "")
 	release := flags.Bool("release", false, "")
 	var paths []string
@@ -222,6 +223,9 @@ func finish(e env, args []string) error {
 		return err
 	}
 	outcome := request.State(pos[1])
+	if *classification != "" && (outcome != request.Returned || (*classification != "avoidable" && *classification != "unavoidable")) {
+		return usageError("--return-class needs returned and avoidable or unavoidable")
+	}
 	switch outcome {
 	case request.Done:
 		if *resultFile == "" {
@@ -280,6 +284,9 @@ func finish(e env, args []string) error {
 		}
 		if err := r.Finish(by, outcome, *reason, evidence, q.now); err != nil {
 			return err
+		}
+		if *classification != "" {
+			q.record(r, "return", *classification, "keeper", "")
 		}
 		if *release {
 			if err := r.AskRelease(q.now); err != nil {
@@ -384,21 +391,13 @@ func (e env) readObject(what, name string) (json.RawMessage, error) {
 	return data, nil
 }
 
-// eligibleFor uses the same snapshot policy for a wake and for each atomic
+// nextBatch uses the same snapshot policy for a wake and for each atomic
 // claim attempt. A pool is evaluated on this keeper's physical target.
-func eligibleFor(requests []*request.Request, name string, now time.Time) ([]*request.Request, []error, error) {
+func nextBatch(inv preflight.Inventory, requests []*request.Request, name string, away map[string]string, now time.Time) (*order.Batch, []error, error) {
 	eligible := make([]*request.Request, 0, len(requests))
 	var blocked []error
-	var inv *preflight.Inventory
 	for _, r := range requests {
 		if r.Mixed == nil && r.Open() && r.Requirements != nil && slices.Contains(r.Devices(), name) {
-			if inv == nil {
-				current, err := preflight.Load()
-				if err != nil {
-					return nil, nil, err
-				}
-				inv = &current
-			}
 			spec := r.Spec
 			if spec.Pool() != nil {
 				spec.Device = name
@@ -415,5 +414,6 @@ func eligibleFor(requests []*request.Request, name string, now time.Time) ([]*re
 		eligible = append(eligible, r)
 	}
 
-	return eligible, blocked, nil
+	batch, err := order.Next(eligible, name, away, now, inv.Enabled)
+	return batch, blocked, err
 }
