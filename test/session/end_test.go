@@ -214,3 +214,45 @@ func TestTheDevicesOwnServicesAreNeverStopped(t *testing.T) {
 		t.Errorf("it ran %s", ran)
 	}
 }
+
+func TestStickServicesSurviveCleanup(t *testing.T) {
+	for _, name := range []string{"firestick", "firestick2", "tcl", "redmi"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var d *devqtest.Device
+			var win *devqtest.Machine
+			if name == "firestick2" {
+				d, win = secondStick(t)
+			} else {
+				w := devqtest.New(t)
+				d = w.Device(name)
+				win = w.Machine("WIN")
+			}
+			id := claimed(t, win, `device="`+name+`"`)
+			apps := []string{"com.termux", "com.termux.boot", "com.tailscale.ipn", "com.spocky.projengmenu", "com.termux.extra"}
+			args := []string{"session", "open", id}
+			for _, app := range apps {
+				args = append(args, "--app", app)
+			}
+			win.OK(args...)
+			undo := d.Get("undo")
+			if name == "firestick" || name == "firestick2" {
+				ends(t, win.Run("session", "clear", name, "com.termux"), 1, "disposable test app")
+			}
+			win.OK("session", "close", name)
+			for _, app := range apps {
+				stick := name == "firestick" || name == "firestick2"
+				keep := stick && (app == "com.termux" || app == "com.termux.boot" || app == "com.spocky.projengmenu")
+				if app == "com.tailscale.ipn" {
+					keep = name == "firestick"
+				}
+				for _, log := range []string{undo, d.Get("ran")} {
+					stopped := strings.Contains("\n"+log+"\n", "\nam force-stop "+app+"\n")
+					if stopped == keep {
+						t.Errorf("cleanup for %s (keep=%t): %q", app, keep, log)
+					}
+				}
+			}
+		})
+	}
+}

@@ -235,7 +235,20 @@ var helpers = []string{"com.callstack.agentdevice.snapshothelper", "com.callstac
 var services = []string{"com.google.android.apps.mediashell", "com.google.android.gms"}
 
 // stays says whether an app runs on when the session ends.
-func (x *hold) stays(app string) bool { return app == x.home || slices.Contains(services, app) }
+func (x *hold) stays(app string) bool {
+	return app == x.home || service(x.device.Name, app)
+}
+
+// Force-stopping a provisioned service also suppresses its boot receiver.
+func service(device, app string) bool {
+	switch app {
+	case "com.termux", "com.termux.boot", "com.spocky.projengmenu":
+		return device == "firestick" || device == "firestick2"
+	case "com.tailscale.ipn":
+		return device == "firestick"
+	}
+	return slices.Contains(services, app)
+}
 
 // stopLater makes the device stop these apps if the session ends without a word.
 func (x *hold) stopLater(apps []string) error {
@@ -418,7 +431,7 @@ func (h *holder) follow(o Order) answer {
 	case "pair":
 		err = h.pair(o.Device, o.Args[0])
 	case "clear", "can-clear", "shared-clear":
-		if !slices.Contains(h.state.Apps, o.Args[0]) || slices.Contains(services, o.Args[0]) {
+		if !slices.Contains(h.state.Apps, o.Args[0]) || service(o.Device, o.Args[0]) {
 			err = errors.New("cleanup requires a disposable test app in this session")
 		} else if h.state.current() != nil {
 			err = errors.New("cannot clear data during an active test")

@@ -102,6 +102,8 @@ For each claimed request, mark readiness when preparation starts with `devq stag
    devq session close tcl
    ```
 
+   Keep Projectivy, Termux and Termux:Boot on both Fire Sticks and Tailscale on the first Stick running after setup. Session cleanup protects those services on those devices, including on disconnect. Never clear their data or report an active service without verifying it.
+
    It stops the test's apps, but not the home screen nor the device's own services, such as Cast. Never force-stop those yourself: they do not come back alone. If port 8009 of the TCL refuses connections, start its Cast again, and not with `start-foreground-service`, which ends after 30 seconds:
 
    ```sh
