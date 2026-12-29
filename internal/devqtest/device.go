@@ -27,10 +27,12 @@ type Device struct {
 // for ten minutes, playing nothing.
 func (w *World) Device(name string) *Device {
 	w.T.Helper()
-	d, ok := device.Find(name)
-	if !ok {
+	list := device.Fixtures()
+	i := slices.IndexFunc(list, func(d device.Device) bool { return d.Name == name })
+	if i < 0 {
 		w.T.Fatalf("no device %q", name)
 	}
+	d := list[i]
 	fake := w.DeviceAt(d.Address)
 	fake.Says(cmp.Or(d.Serial, "SERIALOF"+strings.ToUpper(name)), strings.ReplaceAll(d.Model, "_", " "))
 	return fake
@@ -159,7 +161,7 @@ func freePorts(t *testing.T) int {
 		shift := ports.block + ports.next
 		ports.next += 10
 		free := true
-		for _, d := range device.All() {
+		for _, d := range device.Fixtures() {
 			l, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(d.KeeperPort+shift))
 			if err != nil {
 				free = false
