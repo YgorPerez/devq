@@ -11,6 +11,8 @@ import "time"
 // Get returns the value that a test gives, or "".
 func Get(string) string { return "" }
 
+func Pause(string) {}
+
 // Int returns the number that a test gives, or the normal one.
 func Int(_ string, normal int) int { return normal }
 

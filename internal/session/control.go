@@ -52,6 +52,7 @@ func failure(err error) answer {
 	var busy *Busy
 	var offline *Offline
 	var used *InUse
+	var ended *Ended
 	switch {
 	case errors.As(err, &busy):
 		a.Kind = "busy"
@@ -59,6 +60,8 @@ func failure(err error) answer {
 		a.Kind = "offline"
 	case errors.As(err, &used):
 		a.Kind, a.Verdict = "in use", &used.Verdict
+	case errors.As(err, &ended):
+		a.Kind, a.Report = "ended", ended.Report
 	}
 	return a
 }
@@ -73,6 +76,8 @@ func (a answer) err() error {
 		return &Offline{msg: a.Error}
 	case a.Kind == "in use":
 		return &InUse{*a.Verdict}
+	case a.Kind == "ended" && a.Report != nil:
+		return &Ended{a.Report}
 	}
 	return errors.New(a.Error)
 }
@@ -111,7 +116,11 @@ func (s *State) Tell(o Order) (*Run, *Report, error) {
 		}
 		return nil, nil, fmt.Errorf("the session ended before it answered: %w", err)
 	}
-	return a.Run, a.Report, a.err()
+	err = a.err()
+	if ended, ok := err.(*Ended); ok {
+		s.Report = ended.Report
+	}
+	return a.Run, a.Report, err
 }
 
 // endedMeanwhile reads the state again and returns how the session ended since it

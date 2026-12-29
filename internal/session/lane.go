@@ -63,7 +63,7 @@ func (h *holder) startLane(inv preflight.Inventory, s request.Spec) error {
 	}()
 	select {
 	case <-h.links[0].lock.failed:
-		return h.links[0].lock.failure
+		return h.humanInput()
 	case <-h.links[0].lock.human:
 		return h.humanInput()
 	case <-time.After(min(30*time.Second, h.state.LeaseUntil.Sub(start))):

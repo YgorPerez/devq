@@ -22,6 +22,7 @@ import (
 	"github.com/YgorPerez/devq/internal/clock"
 	"github.com/YgorPerez/devq/internal/device"
 	"github.com/YgorPerez/devq/internal/proc"
+	"github.com/YgorPerez/devq/internal/seam"
 )
 
 // holder is the process that has the session.
@@ -269,7 +270,7 @@ func (h *holder) run(listener net.Listener) {
 	if h.lane != nil {
 		go func() {
 			<-h.lane.done
-			h.end("emulator lane disconnected", false)
+			h.end("emulator lane disconnected")
 		}()
 	}
 	var answers sync.WaitGroup
@@ -286,11 +287,11 @@ func (h *holder) run(listener net.Listener) {
 		go func() {
 			select {
 			case <-x.lock.human:
-				h.end("human input on "+x.device.Name, false)
 			case <-x.lock.failed:
-				h.end(x.lock.reason(x.device.Name), true)
 			case <-h.done:
+				return
 			}
+			h.end("")
 		}()
 	}
 	for {
@@ -300,7 +301,7 @@ func (h *holder) run(listener net.Listener) {
 			answers.Wait()
 			return
 		case <-stop:
-			h.end("its process was told to stop", false)
+			h.end("its process was told to stop")
 		case <-time.After(200 * time.Millisecond):
 			h.endWithLease()
 		}
@@ -312,7 +313,7 @@ func (h *holder) endWithLease() {
 	over := !h.now().Before(h.state.LeaseUntil)
 	h.mu.Unlock()
 	if over {
-		h.end("the keeper's lease ended", false)
+		h.end("the keeper's lease ended")
 	}
 }
 
@@ -326,20 +327,37 @@ func (h *holder) serve(c net.Conn) {
 	json.NewEncoder(c).Encode(h.follow(o)) // the caller may be gone, what it asked is done
 }
 
-func (h *holder) humanInput() error {
+func (h *holder) humanDevice() string {
 	for _, x := range h.links {
 		select {
-		case <-x.lock.failed:
-			return x.lock.failure
 		case <-x.lock.human:
-			return &InUse{Verdict{Device: x.device.Name, InUse: true, Why: []string{"human input"}}}
+			return x.device.Name
 		default:
 		}
 	}
-	return nil
+	return ""
+}
+
+func (h *holder) humanInput() error {
+	var failure error
+	for _, x := range h.links {
+		if x.gone() {
+			failure = x.lock.failure
+			break
+		}
+	}
+	// Check every device after observing EOF. Yield closes the connection,
+	// and a paired device may already have been released.
+	if name := h.humanDevice(); name != "" {
+		return &InUse{Verdict{Device: name, InUse: true, Why: []string{"human input"}}}
+	}
+	return failure
 }
 
 func (h *holder) follow(o Order) answer {
+	if o.Do == "status" {
+		seam.Pause("DEVQ_BEFORE_STATUS")
+	}
 	h.endWithLease() // nothing is done after it, however late the timer is
 	if o.Do != "close" && o.Do != "end" {
 		// Expiry releases the locks before publishing the report. Preserve
@@ -357,7 +375,7 @@ func (h *holder) follow(o Order) answer {
 		return answer{}
 	}
 	if o.Do == "close" {
-		return answer{Report: h.end("", false)}
+		return answer{Report: h.end("")}
 	}
 	h.orders.Lock()
 	defer h.orders.Unlock()
@@ -517,21 +535,19 @@ func (h *holder) did(c Change) error {
 
 // end closes the session, once, and returns its report. After a drop the device
 // puts itself back; there is no way to see that from here.
-func (h *holder) end(early string, dropped bool) *Report {
+func (h *holder) end(early string) *Report {
 	h.orders.Lock()
 	defer h.orders.Unlock()
 	if h.ended {
 		return h.state.Report
 	}
 	for _, x := range h.links {
-		select {
-		case <-x.lock.failed:
+		if x.gone() {
 			early = x.lock.reason(x.device.Name)
-			dropped = true
-		case <-x.lock.human:
-			early = "human input on " + x.device.Name
-		default:
 		}
+	}
+	if name := h.humanDevice(); name != "" {
+		early = "human input on " + name
 	}
 	h.ended = true
 	h.stopWatch()
@@ -539,11 +555,12 @@ func (h *holder) end(early string, dropped bool) *Report {
 	report := h.state.report(h.now(), early)
 	changes := h.state.Changes
 	h.mu.Unlock()
+	seam.Pause("DEVQ_BEFORE_RESTORE")
 	for _, x := range h.links {
 		if err := h.stopAgent(x); err != nil {
 			report.Left = append(report.Left, fmt.Sprintf("the agent-device daemon of %s on this machine: %v", x.device.Name, err))
 		}
-		if dropped && x.gone() {
+		if x.gone() {
 			report.lost(changes, x.device.Name)
 			continue
 		}
@@ -552,9 +569,26 @@ func (h *holder) end(early string, dropped bool) *Report {
 	if err := h.stopLane(); err != nil {
 		report.Left = append(report.Left, err.Error())
 	}
+	// Remember failures before normal release produces EOF on every lock.
+	var failures []string
+	for _, x := range h.links {
+		if x.gone() {
+			failures = append(failures, x.lock.reason(x.device.Name))
+		}
+	}
 	if err := h.release(); err != nil {
 		report.Left = append(report.Left, err.Error())
 	}
+	// A person can take over while we are putting the devices back.
+	if name := h.humanDevice(); name != "" {
+		report.EndedEarly = "human input on " + name
+	}
+	for _, reason := range failures {
+		if reason != report.EndedEarly {
+			report.Left = append(report.Left, reason)
+		}
+	}
+	seam.Pause("DEVQ_BEFORE_REPORT")
 	h.mu.Lock()
 	h.state.Report = report
 	err := h.state.save()

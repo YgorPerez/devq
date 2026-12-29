@@ -194,6 +194,10 @@ func (l *lock) drop(now time.Time) error {
 			return errors.Join(err, errors.New("lock cleanup uncertain: connection did not close"))
 		}
 	}
+	// Process exit closes lines. Let listen consume any buffered physical
+	// events before the holder publishes the final reason.
+	for range l.said {
+	}
 	return err
 }
 

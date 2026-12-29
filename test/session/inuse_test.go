@@ -46,6 +46,54 @@ func TestHumanInputStopsQuietWork(t *testing.T) {
 	m.OK("in-use", "tcl")
 }
 
+func TestHumanInputSurvivesLockRelease(t *testing.T) {
+	t.Parallel()
+	w := devqtest.New(t)
+	d, m := w.Device("tcl"), w.Machine("WIN")
+	w.Device("redmi")
+	m.Env = append(m.Env, "DEVQ_BEFORE_REPORT="+d.Path("released"))
+	opened(t, m, `device="redmi"`, `second_device="tcl"`)
+	defer d.Remove("released")
+	// The first lock has already reached EOF when the second yields.
+	d.Set("physical", "EV_KEY KEY_ENTER DOWN")
+	d.Until("both locks released", func() bool { return d.Get("released") != "" })
+	ends(t, m.Run("session", "exec", "tcl", "--", "adb", "shell", "ls"), inUse, "human input")
+	d.Remove("released")
+	ends(t, m.Run("session", "close", "tcl"), 0, "human input on tcl")
+}
+
+func TestHumanInputWhileExecAwaitsStatus(t *testing.T) {
+	t.Parallel()
+	w := devqtest.New(t)
+	d, m := w.Device("tcl"), w.Machine("WIN")
+	m.Env = append(m.Env, "DEVQ_BEFORE_STATUS="+d.Path("checking"))
+	opened(t, m)
+	defer d.Remove("checking")
+	cmd := m.Start("", "session", "exec", "tcl", "--", "adb", "shell", "ls")
+	d.Until("status requested", func() bool { return d.Get("checking") != "" })
+	d.Set("physical", "EV_KEY KEY_ENTER DOWN")
+	d.Until("session yielded", func() bool { return d.Get("owner") == "" })
+	ends(t, m.Run("session", "close", "tcl"), 0, "human input on tcl")
+	d.Remove("checking")
+	ends(t, cmd.Wait(), inUse, "the session ended", "human input on tcl")
+}
+
+func TestHumanInputDuringPairCleanup(t *testing.T) {
+	t.Parallel()
+	w := devqtest.New(t)
+	d, peer, m := w.Device("tcl"), w.Device("redmi"), w.Machine("WIN")
+	m.Env = append(m.Env, "DEVQ_BEFORE_RESTORE="+d.Path("restoring"))
+	opened(t, m, `device="redmi"`, `second_device="tcl"`)
+	m.OK("session", "did", "tcl", "temporary change")
+	defer d.Remove("restoring")
+	peer.Set("no-monitor", "1")
+	d.Until("cleanup started", func() bool { return d.Get("restoring") != "" })
+	d.Set("physical", "EV_KEY KEY_ENTER DOWN")
+	d.Until("takeover observed", func() bool { return m.Run("session", "status", "tcl").Code == inUse })
+	d.Remove("restoring")
+	ends(t, m.Run("session", "close", "tcl"), 0, `"ended_early": "human input on tcl"`, "physical input monitor failed", "temporary change", "there is no way back")
+}
+
 func TestFixedHDMIBudgetSurvivesPause(t *testing.T) {
 	t.Parallel()
 	w := devqtest.New(t)
