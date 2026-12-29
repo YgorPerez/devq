@@ -409,7 +409,7 @@ func silentOutputs(lines []string) bool {
 func identity(lines []string) device.Identity {
 	var got device.Identity
 	for _, line := range lines {
-		switch key, value, _ := strings.Cut(line, "="); key {
+		switch key, value, _ := strings.Cut(strings.TrimSuffix(line, "\r"), "="); key {
 		case "serial":
 			got.Serial = value
 		case "model":

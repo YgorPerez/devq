@@ -137,6 +137,37 @@ func TestSharedTVSkipsAnOccupiedStickAndWakesOnlyOneKeeper(t *testing.T) {
 	finish(win, id)
 }
 
+func TestFirstStickCannotPowerOnTV(t *testing.T) {
+	t.Parallel()
+	w := devqtest.New(t)
+	w.Device("firestick")
+	w.Device("tcl")
+	win := w.Machine("WIN")
+	win.SetUpWatch("", "firestick", "tcl")
+	win.Watch()
+	queue(t, win, fields{"device": "firestick"})
+	queue(t, win, fields{"device": "tcl"})
+	w.Pass(time.Minute)
+	want(t, "first stick wakes", win.Wakes("firestick"), 1)
+	want(t, "TCL wakes", win.Wakes("tcl"), 1)
+	check := func(text string) {
+		t.Helper()
+		for _, rule := range []string{"Never power on the TV", "TV power commands", "wake, input or playback", "One Touch Play", "Stop if"} {
+			if !strings.Contains(text, rule) {
+				t.Errorf("missing first Stick instruction %q", rule)
+			}
+		}
+	}
+	for _, msg := range win.Messages() {
+		if msg.Thread == win.Thread("firestick") {
+			check(msg.Message)
+		} else if strings.Contains(msg.Message, "One Touch Play") {
+			t.Error("first Stick warning sent to another keeper")
+		}
+	}
+	check(win.OK("help", "keeper"))
+}
+
 func TestThreeTVsCanWorkAtOnce(t *testing.T) {
 	t.Parallel()
 	w := devqtest.New(t)

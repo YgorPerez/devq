@@ -14,6 +14,35 @@ import (
 	"github.com/YgorPerez/devq/internal/devqtest"
 )
 
+func TestSessionAcceptsMatchingCRLFIdentity(t *testing.T) {
+	t.Parallel()
+	d, win := secondStick(t)
+	d.Set("id", "serial=OTHERSTICK\r\nmodel=AFTMM\r\n")
+	opened(t, win, `device="firestick2"`)
+	win.OK("session", "close", "firestick2")
+}
+
+func TestSessionRejectsMismatchedCRLFIdentity(t *testing.T) {
+	for _, tc := range []struct{ name, serial, model string }{
+		{"wrong serial", "DIFFERENT", "AFTMM"},
+		{"wrong model", "OTHERSTICK", "DIFFERENT"},
+		{"leading space", " OTHERSTICK", "AFTMM"},
+		{"trailing space", "OTHERSTICK ", "AFTMM"},
+		{"extra carriage return", "OTHERSTICK\r", "AFTMM"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			d, win := secondStick(t)
+			d.Set("id", "serial="+tc.serial+"\r\nmodel="+tc.model+"\r\n")
+			id := claimed(t, win, `device="firestick2"`)
+			r := win.Run("session", "open", id)
+			if r.Code != offline || !strings.Contains(r.Stderr, "identity does not match") {
+				t.Fatalf("expected identity refusal, got %v", r)
+			}
+		})
+	}
+}
+
 func TestEachDeviceOfATwoDeviceRequestHasItsOwnTools(t *testing.T) {
 	t.Parallel()
 	w := devqtest.New(t)

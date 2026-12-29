@@ -336,7 +336,11 @@ func (w *watcher) wake(o *opened, name string, id int, before *woken) {
 		return
 	}
 	refused := refusedWake.of(name)
-	err := w.message(w.settings.Keepers[name], fmt.Sprintf(wakeMessage, name, w.devq))
+	message := fmt.Sprintf(wakeMessage, name, w.devq)
+	if name == "firestick" {
+		message += "\nNever power on the TV. Never send TV power commands. Avoid any wake, input or playback that could trigger HDMI-CEC One Touch Play. Stop if you cannot rule out turning on the TV."
+	}
+	err := w.message(w.settings.Keepers[name], message)
 	if err != nil && !errors.As(err, new(t3.Unsure)) {
 		w.log.printf("the keeper of %s was not woken: %v", name, err)
 		w.trouble(refused, refusedLimit, "T3 does not take the message that wakes the keeper of %s. Open that thread: it may wait for an answer or be gone. It said: %v", name, err)
